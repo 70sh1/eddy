@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"syscall"
 
 	"github.com/70sh1/eddy/core"
 	"github.com/70sh1/eddy/format"
@@ -202,19 +201,70 @@ func (p *BatchProgress) Fail(i int, err error) {
 		p.summary.Increment()
 	}
 }
+
+var (
+	activeTermMu    sync.Mutex
+	activeTermFD    int
+	activeTermState *term.State
+)
+
+// RestoreTerminal restores the saved terminal state if an interactive password
+// prompt is currently active. It returns true when a prompt was active.
+func RestoreTerminal() bool {
+	activeTermMu.Lock()
+	state := activeTermState
+	fd := activeTermFD
+	activeTermState = nil
+	activeTermMu.Unlock()
+	if state == nil {
+		return false
+	}
+	_ = term.Restore(fd, state)
+	return true
+}
+
+func readPasswordWithState(fd int) ([]byte, error) {
+	var oldState *term.State
+	if term.IsTerminal(fd) {
+		if s, err := term.GetState(fd); err == nil {
+			oldState = s
+			activeTermMu.Lock()
+			activeTermFD = fd
+			activeTermState = s
+			activeTermMu.Unlock()
+		}
+	}
+	defer func() {
+		if oldState != nil {
+			activeTermMu.Lock()
+			if activeTermState == oldState {
+				activeTermState = nil
+			}
+			activeTermMu.Unlock()
+			_ = term.Restore(fd, oldState)
+		}
+	}()
+	return term.ReadPassword(fd)
+}
+
 func AskPassword(mode core.Mode, noEmojiAndColor bool) (string, error) {
+	fd := int(os.Stdin.Fd())
 	fmt.Print(Emoji("🔑 ", noEmojiAndColor), "Password: ")
-	password, err := term.ReadPassword(int(syscall.Stdin))
+	password, err := readPasswordWithState(fd)
 	if err != nil {
+		clear(password)
 		return "", err
 	}
+	defer clear(password)
 	fmt.Print("\r")
 	if mode == core.Encryption {
 		fmt.Print(Emoji("🔑 ", noEmojiAndColor), "Confirm password: ")
-		password2, err := term.ReadPassword(int(syscall.Stdin))
+		password2, err := readPasswordWithState(fd)
 		if err != nil {
+			clear(password2)
 			return "", err
 		}
+		defer clear(password2)
 		if !slices.Equal(password, password2) {
 			fmt.Print("\r")
 			return "", errors.New("passwords do not match")
