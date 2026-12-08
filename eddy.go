@@ -2,12 +2,14 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/70sh1/eddy/core"
@@ -105,7 +108,14 @@ func main() {
 			},
 		},
 	}
-	if err := app.Run(os.Args); err != nil {
+	ctx, getSignalExitCode, stopSignals := setupSignalContext()
+	err := app.RunContext(ctx, os.Args)
+	stopSignals()
+	if code := getSignalExitCode(); code != 0 {
+		pathutils.CleanupTrackedPaths()
+		os.Exit(code)
+	}
+	if err != nil {
 		var reported reportedBatchError
 		if errors.As(err, &reported) {
 			os.Exit(1)
@@ -114,8 +124,6 @@ func main() {
 	}
 }
 
-// reportedBatchError marks batch failures that were already shown inline in the
-// per-file progress bars, so they are not printed a second time.
 type reportedBatchError struct {
 	err error
 }
@@ -147,6 +155,56 @@ func checkAnyOutputAvailable(paths, outputs []string, overwrite bool) error {
 	return errors.Join(errs...)
 }
 
+func signalExitCode(sig os.Signal) int {
+	if sig == syscall.SIGTERM {
+		return 143
+	}
+	return 130
+}
+
+func setupSignalContext() (context.Context, func() int, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	var exitCode atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		first := true
+		for {
+			select {
+			case sig := <-sigCh:
+				code := signalExitCode(sig)
+				exitCode.CompareAndSwap(0, int32(code))
+				if ui.RestoreTerminal() {
+					fmt.Fprintln(os.Stderr)
+					pathutils.CleanupTrackedPaths()
+					os.Exit(code)
+				}
+				if first {
+					first = false
+					cancel()
+				} else {
+					pathutils.CleanupTrackedPaths()
+					os.Exit(code)
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	stop := func() {
+		signal.Stop(sigCh)
+		close(done)
+		cancel()
+	}
+	getExitCode := func() int {
+		return int(exitCode.Load())
+	}
+	return ctx, getExitCode, stop
+}
+
 func printDoneMessage(startTime time.Time, noEmojiAndColor bool) {
 	fmt.Println()
 	deltaTime := time.Since(startTime).Round(time.Millisecond)
@@ -172,14 +230,25 @@ func encrypt(cCtx *cli.Context) error {
 
 	outputDir := cCtx.String("output")
 	overwrite := cCtx.Bool("overwrite")
+	passGenSet := cCtx.IsSet("passgenlen")
 	passGenLen := cCtx.Int("passgenlen")
 	noEmojiAndColor := cCtx.Bool("no-emoji")
+	unsafePasswordSet := cCtx.IsSet("unsafe-password")
 	password := cCtx.String("unsafe-password")
+	if unsafePasswordSet && password == "" {
+		return errors.New("--unsafe-password must not be empty")
+	}
+	if passGenSet && passGenLen < 6 {
+		return errors.New("failed to generate passphrase; length less than 6 is not secure")
+	}
+	if passGenSet && unsafePasswordSet {
+		return errors.New("cannot use --passgenlen together with --unsafe-password")
+	}
 	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
 	if err != nil {
 		return err
 	}
-	paths := append(cCtx.Args().Tail(), cCtx.Args().First())
+	paths := slices.Clone(cCtx.Args().Slice())
 
 	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
 		return err
@@ -191,8 +260,13 @@ func encrypt(cCtx *cli.Context) error {
 	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
 		return err
 	}
+	if cCtx.Context != nil {
+		if err := cCtx.Context.Err(); err != nil {
+			return err
+		}
+	}
 	fmt.Println()
-	if password == "" && passGenLen == 0 {
+	if !unsafePasswordSet && !passGenSet {
 		if password, err = ui.AskPassword(core.Encryption, noEmojiAndColor); err != nil {
 			return err
 		}
@@ -210,7 +284,7 @@ func encrypt(cCtx *cli.Context) error {
 		)
 	}
 
-	err = encryptFilesWithMemory(paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
+	err = encryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
 	if err != nil {
 		return err
 	}
@@ -225,11 +299,30 @@ func outputPaths(paths []string, outputDir string, mode core.Mode) ([]string, er
 	for i, path := range paths {
 		if mode == core.Encryption {
 			outputs[i] = path + ".eddy"
+			if outputDir != "" {
+				outputs[i] = filepath.Join(outputDir, filepath.Base(outputs[i]))
+			}
 		} else {
-			outputs[i] = strings.TrimSuffix(path, ".eddy")
+			base := filepath.Base(path)
+			outBase := strings.TrimSuffix(base, ".eddy")
+			if outBase == "" || outBase == "." || outBase == ".." || strings.ContainsAny(outBase, `/\`) {
+				return nil, fmt.Errorf("invalid output filename derived from %q", path)
+			}
+			if outputDir != "" {
+				outputs[i] = filepath.Join(outputDir, outBase)
+			} else {
+				dir := filepath.Dir(path)
+				if dir == "." && !strings.ContainsAny(path, `/\`) {
+					outputs[i] = outBase
+				} else {
+					outputs[i] = filepath.Join(dir, outBase)
+				}
+			}
 		}
-		if outputDir != "" {
-			outputs[i] = filepath.Join(outputDir, filepath.Base(outputs[i]))
+	}
+	for i, path := range paths {
+		if pathutils.SameExistingFile(path, outputs[i]) {
+			return nil, fmt.Errorf("%s: input and output refer to the same file; choose a different output directory", path)
 		}
 	}
 	if err := pathutils.CheckDistinctOutputs(outputs); err != nil {
@@ -296,6 +389,7 @@ func scheduleBatch(paths []string) (order []int, large []bool, largeCount int) {
 }
 
 func processBatch(
+	ctx context.Context,
 	paths, outputs []string,
 	overwrite, noEmojiAndColor bool,
 	maxMemory int64,
@@ -305,8 +399,14 @@ func processBatch(
 	if len(paths) == 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	order, large, largeCount := scheduleBatch(paths)
-	var opts []core.BatchOption
+	opts := []core.BatchOption{core.WithContext(ctx)}
 	if maxMemory > 0 {
 		opts = append(opts, core.WithMaxMemory(maxMemory))
 	}
@@ -328,6 +428,27 @@ func processBatch(
 		pathOut := outputs[i]
 		isLarge := large[i]
 
+		if err := ctx.Err(); err != nil {
+			batch.SkipFile(isLarge)
+			fileErrors[i] = err
+			return
+		}
+
+		defer func() {
+			if r := recover(); r != nil {
+				panicErr := fmt.Errorf("internal error: %v", r)
+				fileErrors[i] = fmt.Errorf("%s: %w", pathIn, panicErr)
+				progress.Fail(i, panicErr)
+			}
+		}()
+
+		if pathutils.SameExistingFile(pathIn, pathOut) {
+			batch.SkipFile(isLarge)
+			err := errors.New("input and output refer to the same file; choose a different output directory")
+			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
+			progress.Fail(i, err)
+			return
+		}
 		if err := pathutils.CheckOutputAvailable(pathOut, overwrite); err != nil {
 			batch.SkipFile(isLarge)
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
@@ -366,7 +487,11 @@ func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAn
 }
 
 func encryptFilesWithMemory(paths, outputs []string, password string, overwrite, noEmojiAndColor bool, maxMemory int64) error {
-	return processBatch(paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔒", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
+	return encryptFilesContext(context.Background(), paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
+}
+
+func encryptFilesContext(ctx context.Context, paths, outputs []string, password string, overwrite, noEmojiAndColor bool, maxMemory int64) error {
+	return processBatch(ctx, paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔒", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
 		return p.EncryptFile(src, out, password, overwrite, w)
 	})
 }
@@ -378,12 +503,16 @@ func decrypt(cCtx *cli.Context) error {
 	outputDir := cCtx.String("output")
 	overwrite := cCtx.Bool("overwrite")
 	noEmojiAndColor := cCtx.Bool("no-emoji")
+	unsafePasswordSet := cCtx.IsSet("unsafe-password")
 	password := cCtx.String("unsafe-password")
+	if unsafePasswordSet && password == "" {
+		return errors.New("--unsafe-password must not be empty")
+	}
 	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
 	if err != nil {
 		return err
 	}
-	paths := append(cCtx.Args().Tail(), cCtx.Args().First())
+	paths := slices.Clone(cCtx.Args().Slice())
 
 	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
 		return err
@@ -395,15 +524,20 @@ func decrypt(cCtx *cli.Context) error {
 	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
 		return err
 	}
+	if cCtx.Context != nil {
+		if err := cCtx.Context.Err(); err != nil {
+			return err
+		}
+	}
 	fmt.Println()
-	if password == "" {
+	if !unsafePasswordSet {
 		if password, err = ui.AskPassword(core.Decryption, noEmojiAndColor); err != nil {
 			return err
 		}
 	}
 
 	startTime := time.Now()
-	err = decryptFilesWithMemory(paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
+	err = decryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
 	if err != nil {
 		return err
 	}
@@ -417,7 +551,11 @@ func decryptFiles(paths, outputs []string, password string, overwrite, force, no
 }
 
 func decryptFilesWithMemory(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool, maxMemory int64) error {
-	return processBatch(paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔓", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
+	return decryptFilesContext(context.Background(), paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
+}
+
+func decryptFilesContext(ctx context.Context, paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool, maxMemory int64) error {
+	return processBatch(ctx, paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔓", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
 		return p.DecryptFile(src, out, password, force, overwrite, w)
 	})
 }
