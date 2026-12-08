@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/cipher"
 	"errors"
 	"hash"
@@ -217,6 +218,7 @@ func readFullChunk(src io.Reader, buf []byte) (int, error) {
 }
 
 type parallelPipeConfig struct {
+	ctx          context.Context
 	dst          io.Writer
 	src          io.Reader
 	srcFile      *os.File
@@ -233,6 +235,7 @@ type parallelPipeConfig struct {
 }
 
 type serialPromoteConfig struct {
+	ctx        context.Context
 	processor  FileProcessor
 	dst        io.Writer
 	src        io.Reader
@@ -250,8 +253,10 @@ type serialPromoteConfig struct {
 
 func copySerialWithPromotion(cfg serialPromoteConfig) error {
 	bp := getBuf(bufSize)
+	maxUsed := 0
 	defer func() {
 		if bp != nil {
+			*bp = (*bp)[:maxUsed]
 			putBuf(bp)
 		}
 	}()
@@ -263,12 +268,18 @@ func copySerialWithPromotion(cfg serialPromoteConfig) error {
 	emptyReads := 0
 
 	for {
+		if cfg.ctx != nil {
+			if err := cfg.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if cfg.canPromote && processed > 0 && processed%64 == 0 {
 			left := cfg.remaining - processed
 			usePipe, chunkSize, stripes := cfg.processor.pipelinePlan(cfg.isRegular, left, cfg.mac != nil)
 			if usePipe {
 				counter64 := uint64(1) + uint64(processed)/64
 				if counter64 < 1<<32 {
+					*bp = (*bp)[:maxUsed]
 					putBuf(bp)
 					bp = nil
 					if cfg.processor.onPromote != nil {
@@ -279,6 +290,7 @@ func copySerialWithPromotion(cfg serialPromoteConfig) error {
 						pool = cfg.processor.batch.getCryptPool()
 					}
 					return copyParallelPipeline(parallelPipeConfig{
+						ctx:          cfg.ctx,
 						dst:          cfg.dst,
 						src:          cfg.src,
 						srcFile:      cfg.srcFile,
@@ -309,6 +321,9 @@ func copySerialWithPromotion(cfg serialPromoteConfig) error {
 		}
 
 		if n > 0 {
+			if n > maxUsed {
+				maxUsed = n
+			}
 			emptyReads = 0
 			chunk := buf[:n]
 			if cfg.decrypt {
@@ -351,6 +366,11 @@ func copySerialWithPromotion(cfg serialPromoteConfig) error {
 }
 
 func copyParallelPipeline(cfg parallelPipeConfig) (returnErr error) {
+	if cfg.ctx != nil {
+		if err := cfg.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	chunkSize := cfg.chunkSize
 	if chunkSize <= 0 {
 		chunkSize = pipelineChunk
@@ -395,6 +415,10 @@ func copyParallelPipeline(cfg parallelPipeConfig) (returnErr error) {
 		cancelOnce.Do(func() {
 			close(cancelled)
 		})
+	}
+	var stopCancel func() bool
+	if cfg.ctx != nil {
+		stopCancel = context.AfterFunc(cfg.ctx, cancel)
 	}
 
 	var outcomes [3]pipelineOutcome
@@ -522,6 +546,9 @@ func copyParallelPipeline(cfg parallelPipeConfig) (returnErr error) {
 		}
 		close(ch1)
 		stageWG.Wait()
+		if stopCancel != nil {
+			stopCancel()
+		}
 		localPool.Close()
 		for _, bp := range rented {
 			if bp != nil {
@@ -549,6 +576,9 @@ func copyParallelPipeline(cfg parallelPipeConfig) (returnErr error) {
 					returnErr = errors.Join(returnErr, outcomes[i].err)
 				}
 			}
+		}
+		if returnErr == nil && cfg.ctx != nil && cfg.ctx.Err() != nil {
+			returnErr = cfg.ctx.Err()
 		}
 	}()
 

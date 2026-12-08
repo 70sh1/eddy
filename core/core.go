@@ -26,7 +26,46 @@ const (
 const (
 	headerLen = 92
 	bufSize   = 1 << 20
+
+	// MaxPayloadSize is the maximum payload size supported by RFC 8439 ChaCha20
+	// after counter 0 is consumed to derive the 64-byte BLAKE2b MAC key
+	// (256 GiB - 64 bytes).
+	MaxPayloadSize int64 = (1<<32 - 1) * 64
 )
+
+// ErrFileTooLarge is returned when an input exceeds the ChaCha20 payload limit.
+var ErrFileTooLarge = errors.New("file exceeds maximum supported size (256 GiB - 64 bytes)")
+
+// progressZeroBuf is a read-only zeroed BSS buffer used to report byte progress
+// without exposing plaintext or ciphertext bytes to progress writers.
+var progressZeroBuf [largeChunk]byte
+
+type progressCountWriter struct {
+	w io.Writer
+}
+
+func (p progressCountWriter) Write(b []byte) (int, error) {
+	rem := len(b)
+	for rem > 0 {
+		n := min(rem, len(progressZeroBuf))
+		written, err := p.w.Write(progressZeroBuf[:n])
+		if err != nil {
+			return len(b) - rem + written, err
+		}
+		if written != n {
+			return len(b) - rem + written, io.ErrShortWrite
+		}
+		rem -= n
+	}
+	return len(b), nil
+}
+
+func wrapProgress(progress io.Writer) io.Writer {
+	if progress == nil || progress == io.Discard {
+		return nil
+	}
+	return progressCountWriter{w: progress}
+}
 
 //go:embed wordlist.txt
 var wordlist string

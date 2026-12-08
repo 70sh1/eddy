@@ -16,4 +16,4 @@ An encrypted file has the following structure. No delimiters or flags. This prov
 
 | nonce    | scrypt salt | MAC tag  | ecnrypted file contents |
 | -------- | ----------- | -------- | ----------------------- |
-| 12 bytes | 16 bytes    | 64 bytes | 0~256GiB                |
+| 12 bytes | 16 bytes    | 64 bytes | 0~(256 GiB - 64 bytes)  |

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -339,17 +340,41 @@ func newKDFPool(slots, stride int, pendingFiles int64) *kdfPool {
 }
 
 func (p *kdfPool) derive(password string, salt []byte) ([]byte, error) {
+	return p.deriveCtx(context.Background(), password, salt)
+}
+
+func (p *kdfPool) deriveCtx(ctx context.Context, password string, salt []byte) ([]byte, error) {
 	if len(salt) != 16 {
 		return nil, errors.New("wrong scrypt salt length")
 	}
+	if ctx != nil && ctx.Err() != nil {
+		p.pending.Add(-1)
+		p.drainIdle()
+		return nil, ctx.Err()
+	}
 
-	p.sem <- struct{}{}
+	if ctx != nil {
+		select {
+		case p.sem <- struct{}{}:
+		case <-ctx.Done():
+			p.pending.Add(-1)
+			p.drainIdle()
+			return nil, ctx.Err()
+		}
+	} else {
+		p.sem <- struct{}{}
+	}
 	defer func() { <-p.sem }()
 
 	if p.closed.Load() {
 		p.pending.Add(-1)
 		p.drainIdle()
 		return nil, errors.New("kdf pool closed")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		p.pending.Add(-1)
+		p.drainIdle()
+		return nil, ctx.Err()
 	}
 
 	var buf *offHeapBuf
@@ -358,15 +383,27 @@ func (p *kdfPool) derive(password string, salt []byte) ([]byte, error) {
 	default:
 		buf = allocOffHeap(p.arenaBytes)
 	}
+	returned := false
+	defer func() {
+		if !returned && buf != nil {
+			buf.release()
+		}
+	}()
 
 	key, err := scryptKeyWithScratch(password, salt, buf.words, p.stride)
 	rem := p.pending.Add(-1)
-	if rem <= 0 || p.closed.Load() {
+	if rem <= 0 || p.closed.Load() || (ctx != nil && ctx.Err() != nil) {
+		returned = true
 		buf.release()
 		p.drainIdle()
+		if err == nil && ctx != nil && ctx.Err() != nil {
+			clear(key)
+			return nil, ctx.Err()
+		}
 		return key, err
 	}
 
+	returned = true
 	select {
 	case p.idle <- buf:
 		if p.pending.Load() <= 0 || p.closed.Load() {

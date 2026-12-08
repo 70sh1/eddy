@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"io"
 	"os"
 	"runtime"
@@ -24,10 +25,18 @@ type Batch struct {
 	remainingLarge atomic.Int64
 	maxMemory      int64
 	kdfStride      int
+	ctx            context.Context
 }
 
 // BatchOption configures a Batch.
 type BatchOption func(*Batch)
+
+// WithContext binds a cancellation context to all operations in the batch.
+func WithContext(ctx context.Context) BatchOption {
+	return func(b *Batch) {
+		b.ctx = ctx
+	}
+}
 
 // WithMaxMemory caps total scrypt scratch memory used by the batch in bytes.
 func WithMaxMemory(bytes int64) BatchOption {
@@ -186,9 +195,20 @@ func (p FileProcessor) pipelinePlan(isRegular bool, remaining int64, authenticat
 	return true, chunkSize, stripes
 }
 
+func (p FileProcessor) context() context.Context {
+	if p.batch != nil && p.batch.ctx != nil {
+		return p.batch.ctx
+	}
+	return context.Background()
+}
+
 func (p FileProcessor) deriveKey(password string, salt []byte) ([]byte, error) {
+	ctx := p.context()
 	if p.batch != nil && p.batch.kdf != nil {
-		return p.batch.kdf.derive(password, salt)
+		return p.batch.kdf.deriveCtx(ctx, password, salt)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return deriveKeyWithPlan(password, salt, p.kdfStride)
 }
