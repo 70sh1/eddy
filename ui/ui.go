@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/70sh1/eddy/core"
@@ -59,7 +58,7 @@ func NewBarPool(paths []string, noEmojiAndColor bool) (*BarPool, []*pb.ProgressB
 	barTmpl := `{{ string . "status" }} {{ string . "filename" }} {{ string . "filesize" }} {{ bar . "[" "-"  ">" " " "]" }} {{ string . "error" }}`
 	bars := make([]*pb.ProgressBar, len(paths))
 	for i, path := range paths {
-		bar := pb.New64(1).SetTemplateString(barTmpl).SetWidth(90)
+		bar := pb.New64(1).SetTemplateString(barTmpl).SetMaxWidth(90)
 		bar.Set("status", Emoji("  ", noEmojiAndColor))
 		bar.Set("filename", pathutils.FilenameOverflow(filepath.Base(path), 25))
 		bars[i] = bar
@@ -72,6 +71,8 @@ func BarFail(bar *pb.ProgressBar, err error, noEmojiAndColor bool) {
 	if !noEmojiAndColor {
 		errText = color.RedString(errText)
 	}
+	bar.SetTemplateString(`{{ string . "status" }} {{ string . "filename" }} {{ string . "error" }}`)
+	bar.SetMaxWidth(0)
 	bar.Set("status", Emoji("❌", noEmojiAndColor))
 	bar.Set("error", errText)
 }
@@ -92,7 +93,8 @@ type BatchProgress struct {
 	pool     *BarPool
 	bars     []*pb.ProgressBar
 	summary  *pb.ProgressBar
-	failed   atomic.Int64
+	failedMu sync.Mutex
+	failed   int64
 	noEmoji  bool
 	terminal bool
 	stopOnce sync.Once
@@ -112,7 +114,7 @@ func NewBatchProgress(paths []string, noEmojiAndColor bool) *BatchProgress {
 		}
 	}
 	barTmpl := `{{ string . "status" }} {{ bar . "[" "-" ">" " " "]" }} {{ counters . }} {{ string . "failed" }}`
-	summary := pb.New64(int64(len(paths))).SetTemplateString(barTmpl).SetWidth(90)
+	summary := pb.New64(int64(len(paths))).SetTemplateString(barTmpl).SetMaxWidth(90)
 	summary.Set("status", Emoji("⚡ ", noEmojiAndColor))
 	summary.SetWriter(os.Stderr)
 	return &BatchProgress{
@@ -133,6 +135,12 @@ func (p *BatchProgress) Start() error {
 		p.summary.Start()
 	}
 	return nil
+}
+
+// IndividualBarsShown reports whether per-file progress bars were rendered to
+// an interactive terminal (meaning per-file errors were already shown inline).
+func (p *BatchProgress) IndividualBarsShown() bool {
+	return p.terminal && p.pool != nil && p.pool.started
 }
 
 func (p *BatchProgress) Stop() {
@@ -183,16 +191,17 @@ func (p *BatchProgress) Fail(i int, err error) {
 		return
 	}
 	if p.summary != nil {
-		n := p.failed.Add(1)
-		msg := fmt.Sprintf("(%d failed)", n)
+		p.failedMu.Lock()
+		p.failed++
+		msg := fmt.Sprintf("(%d failed)", p.failed)
 		if !p.noEmoji {
 			msg = color.RedString(msg)
 		}
 		p.summary.Set("failed", msg)
+		p.failedMu.Unlock()
 		p.summary.Increment()
 	}
 }
-
 func AskPassword(mode core.Mode, noEmojiAndColor bool) (string, error) {
 	fmt.Print(Emoji("🔑 ", noEmojiAndColor), "Password: ")
 	password, err := term.ReadPassword(int(syscall.Stdin))

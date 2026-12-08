@@ -106,8 +106,45 @@ func main() {
 		},
 	}
 	if err := app.Run(os.Args); err != nil {
-		log.Fatal(err)
+		var reported reportedBatchError
+		if errors.As(err, &reported) {
+			os.Exit(1)
+		}
+		printFatalError(err)
 	}
+}
+
+// reportedBatchError marks batch failures that were already shown inline in the
+// per-file progress bars, so they are not printed a second time.
+type reportedBatchError struct {
+	err error
+}
+
+func (e reportedBatchError) Error() string { return e.err.Error() }
+func (e reportedBatchError) Unwrap() error { return e.err }
+
+func printFatalError(err error) {
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if line != "" {
+			log.Print(line)
+		}
+	}
+	os.Exit(1)
+}
+
+func checkAnyOutputAvailable(paths, outputs []string, overwrite bool) error {
+	if overwrite || len(outputs) == 0 {
+		return nil
+	}
+	errs := make([]error, 0, len(outputs))
+	for i, out := range outputs {
+		err := pathutils.CheckOutputAvailable(out, false)
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", paths[i], err))
+	}
+	return errors.Join(errs...)
 }
 
 func printDoneMessage(startTime time.Time, noEmojiAndColor bool) {
@@ -149,6 +186,9 @@ func encrypt(cCtx *cli.Context) error {
 	}
 	outputs, err := outputPaths(paths, outputDir, core.Encryption)
 	if err != nil {
+		return err
+	}
+	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
 		return err
 	}
 	fmt.Println()
@@ -314,7 +354,11 @@ func processBatch(
 	})
 
 	progress.Stop()
-	return errors.Join(fileErrors...)
+	joined := errors.Join(fileErrors...)
+	if joined != nil && progress.IndividualBarsShown() {
+		return reportedBatchError{err: joined}
+	}
+	return joined
 }
 
 func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAndColor bool) error {
@@ -346,6 +390,9 @@ func decrypt(cCtx *cli.Context) error {
 	}
 	outputs, err := outputPaths(paths, outputDir, core.Decryption)
 	if err != nil {
+		return err
+	}
+	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
 		return err
 	}
 	fmt.Println()
