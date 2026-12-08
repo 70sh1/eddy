@@ -30,6 +30,11 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 		}
 	}()
 
+	ctx := p.context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	sourceInfo, err := source.Stat()
 	if err != nil {
 		return fmt.Errorf("error checking input file: %w", err)
@@ -69,6 +74,9 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 		if offset, seekErr := source.Seek(0, io.SeekCurrent); seekErr == nil {
 			isRegular = true
 			remaining = max(0, sourceInfo.Size()-offset)
+			if remaining > MaxPayloadSize {
+				return ErrFileTooLarge
+			}
 			if remaining > 0 {
 				adviseSequentialRead(source, sourceInfo.Size())
 			}
@@ -85,17 +93,26 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 		return err
 	}
 	defer clear(key)
+	prog := wrapProgress(progress)
 
 	var prefix []byte
 	if !force && isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
 		bp := getBuf(smallFileMax + 1)
-		defer putBuf(bp)
+		touched := 0
+		defer func() {
+			*bp = (*bp)[:touched]
+			putBuf(bp)
+		}()
 		buf := *bp
 		n, readErr := readFullChunk(source, buf)
+		touched = n
 		if readErr != nil && readErr != io.EOF {
 			return readErr
 		}
 		if readErr == io.EOF && n <= smallFileMax {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := writeComplete(proc.blake, buf[:n]); err != nil {
 				return err
 			}
@@ -109,31 +126,40 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 			if err != nil {
 				return err
 			}
-			defer pathutils.CloseAndRemove(tmpFile)
+			untrack := pathutils.TrackTempPath(tmpFile.Name())
+			defer func() {
+				pathutils.CloseAndRemove(tmpFile)
+				untrack()
+			}()
 
 			if n > 0 {
 				if err := writeComplete(tmpFile, buf[:n]); err != nil {
-					clear(buf[:n])
 					return err
 				}
-				if progress != nil && progress != io.Discard {
-					err = writeComplete(progress, buf[:n])
+				if prog != nil {
+					if err := writeComplete(prog, buf[:n]); err != nil {
+						return err
+					}
 				}
 			}
-			clear(buf[:n])
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			return pathutils.CommitOutput(tmpFile, pathOut, overwrite)
 		}
 		prefix = bytes.Clone(buf[:n])
+		defer clear(prefix)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
 	if err != nil {
 		return err
 	}
-	defer pathutils.CloseAndRemove(tmpFile)
+	untrack := pathutils.TrackTempPath(tmpFile.Name())
+	defer func() {
+		pathutils.CloseAndRemove(tmpFile)
+		untrack()
+	}()
 
 	if isRegular && remaining >= 4<<20 {
 		preallocateFile(tmpFile, remaining)
@@ -141,8 +167,8 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 
 	// Decrypt into the temporary file without publishing unauthenticated data.
 	var dst io.Writer = tmpFile
-	if progress != nil && progress != io.Discard {
-		dst = io.MultiWriter(tmpFile, progress)
+	if prog != nil {
+		dst = io.MultiWriter(tmpFile, prog)
 	}
 
 	usePipe, chunkSize, stripes := p.pipelinePlan(isRegular, remaining, !force)
@@ -156,6 +182,7 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 			pool = p.batch.getCryptPool()
 		}
 		err = copyParallelPipeline(parallelPipeConfig{
+			ctx:          ctx,
 			dst:          dst,
 			src:          source,
 			srcFile:      source,
@@ -180,6 +207,7 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 			mac = proc.blake
 		}
 		err = copySerialWithPromotion(serialPromoteConfig{
+			ctx:        ctx,
 			processor:  p,
 			dst:        dst,
 			src:        ciphertext,
@@ -196,6 +224,9 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 		})
 	}
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

@@ -37,11 +37,14 @@ func FilenameOverflow(s string, n int) string {
 // Cleans given paths and outputDir (which is also assumed to be a path) and checks for duplicates.
 // Returns cleaned paths or error if any of the checks failed.
 func CleanAndCheckPaths(paths []string, outputDir string) ([]string, string, error) {
-	if len(paths) == 1 && paths[0] == "" {
+	if len(paths) == 0 || (len(paths) == 1 && paths[0] == "") {
 		return nil, "", errors.New("empty path sequence")
 	}
 
 	for i := range paths {
+		if paths[i] == "" {
+			return nil, "", errors.New("empty path is not allowed")
+		}
 		paths[i] = filepath.Clean(paths[i])
 	}
 

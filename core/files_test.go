@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -509,4 +510,54 @@ func TestMidFilePipelinePromotion(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, borderPlain, got)
 	})
+}
+
+func TestBatchContextCancellationCleansTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "large.bin")
+	plain := patternData(4 * bufSize)
+	require.NoError(t, os.WriteFile(inPath, plain, 0o600))
+
+	encPath := inPath + ".eddy"
+	src, err := os.Open(inPath)
+	require.NoError(t, err)
+	require.NoError(t, EncryptFile(src, encPath, password, false, io.Discard))
+	require.NoError(t, src.Close())
+
+	for _, mode := range []string{"encrypt", "decrypt"} {
+		t.Run(mode, func(t *testing.T) {
+			outDir := t.TempDir()
+			outPath := filepath.Join(outDir, "out.bin")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			batch := NewBatch(1, 1, WithContext(ctx), WithMaxMemory(64<<20))
+			defer batch.Close()
+			proc := batch.Processor()
+			proc.minSize = 2 * bufSize
+
+			prog := writerFunc(func(b []byte) (int, error) {
+				cancel()
+				return len(b), nil
+			})
+
+			if mode == "encrypt" {
+				s, err := os.Open(inPath)
+				require.NoError(t, err)
+				defer s.Close()
+				err = proc.EncryptFile(s, outPath, password, false, prog)
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				s, err := os.Open(encPath)
+				require.NoError(t, err)
+				defer s.Close()
+				err = proc.DecryptFile(s, outPath, password, false, false, prog)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+
+			entries, err := os.ReadDir(outDir)
+			require.NoError(t, err)
+			require.Empty(t, entries, "canceled operation must not leave output or temp files")
+		})
+	}
 }

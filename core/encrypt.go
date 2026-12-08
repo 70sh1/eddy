@@ -54,12 +54,32 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 		}
 	}()
 
+	ctx := p.context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("error checking input file: %w", err)
+	}
+	outputInfo, err := os.Stat(pathOut)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("error checking output file: %w", err)
+	}
+	if err == nil && os.SameFile(sourceInfo, outputInfo) {
+		return errors.New("input and output refer to the same file; choose a different output directory")
+	}
+
 	var isRegular bool
 	var remaining int64
-	if sourceInfo, err := source.Stat(); err == nil && sourceInfo.Mode().IsRegular() {
-		if offset, err := source.Seek(0, io.SeekCurrent); err == nil {
+	if sourceInfo.Mode().IsRegular() {
+		if offset, seekErr := source.Seek(0, io.SeekCurrent); seekErr == nil {
 			isRegular = true
 			remaining = max(0, sourceInfo.Size()-offset)
+			if remaining > MaxPayloadSize {
+				return ErrFileTooLarge
+			}
 			if remaining > 0 {
 				adviseSequentialRead(source, remaining)
 			}
@@ -80,17 +100,26 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 	defer clear(key)
 	enc := (*encryptor)(proc)
+	prog := wrapProgress(progress)
 
 	var prefix []byte
 	if isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
 		bp := getBuf(headerLen + smallFileMax + 1)
-		defer putBuf(bp)
+		touched := 0
+		defer func() {
+			*bp = (*bp)[:touched]
+			putBuf(bp)
+		}()
 		buf := *bp
 		n, readErr := readFullChunk(source, buf[headerLen:])
+		touched = headerLen + n
 		if readErr != nil && readErr != io.EOF {
 			return readErr
 		}
 		if readErr == io.EOF && n <= smallFileMax {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			copy(buf[:12], enc.nonce)
 			copy(buf[12:28], enc.scryptSalt)
 			ct := buf[headerLen : headerLen+n]
@@ -104,27 +133,39 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			if err != nil {
 				return err
 			}
-			defer pathutils.CloseAndRemove(tmpFile)
+			untrack := pathutils.TrackTempPath(tmpFile.Name())
+			defer func() {
+				pathutils.CloseAndRemove(tmpFile)
+				untrack()
+			}()
 
 			if err := writeComplete(tmpFile, buf[:headerLen+n]); err != nil {
 				return err
 			}
-			if progress != nil && progress != io.Discard && n > 0 {
-				if err := writeComplete(progress, ct); err != nil {
+			if prog != nil && n > 0 {
+				if err := writeComplete(prog, ct); err != nil {
 					return err
 				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			return pathutils.CommitOutput(tmpFile, pathOut, overwrite)
 		}
 		// File grew beyond smallFileMax while reading; spill seamlessly to streaming.
 		prefix = bytes.Clone(buf[headerLen : headerLen+n])
+		defer clear(prefix)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
 	if err != nil {
 		return err
 	}
-	defer pathutils.CloseAndRemove(tmpFile)
+	untrack := pathutils.TrackTempPath(tmpFile.Name())
+	defer func() {
+		pathutils.CloseAndRemove(tmpFile)
+		untrack()
+	}()
 
 	if isRegular && remaining >= 4<<20 {
 		preallocateFile(tmpFile, remaining+headerLen)
@@ -138,8 +179,8 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 
 	var dst io.Writer = tmpFile
-	if progress != nil && progress != io.Discard {
-		dst = io.MultiWriter(tmpFile, progress)
+	if prog != nil {
+		dst = io.MultiWriter(tmpFile, prog)
 	}
 
 	usePipe, chunkSize, stripes := p.pipelinePlan(isRegular, remaining, true)
@@ -149,6 +190,7 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			pool = p.batch.getCryptPool()
 		}
 		err = copyParallelPipeline(parallelPipeConfig{
+			ctx:          ctx,
 			dst:          dst,
 			src:          source,
 			srcFile:      source,
@@ -169,6 +211,7 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			r = io.MultiReader(bytes.NewReader(prefix), source)
 		}
 		err = copySerialWithPromotion(serialPromoteConfig{
+			ctx:        ctx,
 			processor:  p,
 			dst:        dst,
 			src:        r,
@@ -185,6 +228,9 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 		})
 	}
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

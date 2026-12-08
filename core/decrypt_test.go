@@ -200,6 +200,51 @@ func TestDecryptFileProgressFailurePreservesOutput(t *testing.T) {
 	require.Len(t, entries, 1)
 }
 
+func TestProgressWriterNeverReceivesPlaintextOrCiphertext(t *testing.T) {
+	for _, size := range []int{64, smallFileMax + 4096} {
+		t.Run(string(rune('0'+size%10)), func(t *testing.T) {
+			dir := t.TempDir()
+			input := filepath.Join(dir, "secret.bin")
+			plaintext := bytes.Repeat([]byte("SECRET-PLAINTEXT"), size/16+1)[:size]
+			require.NoError(t, os.WriteFile(input, plaintext, 0o600))
+
+			assertAllZero := func(t *testing.T, expectedBytes int) (io.Writer, *int) {
+				var total int
+				w := writerFunc(func(b []byte) (int, error) {
+					total += len(b)
+					for _, ch := range b {
+						if ch != 0 {
+							t.Fatalf("progress writer received non-zero byte 0x%02x", ch)
+						}
+					}
+					return len(b), nil
+				})
+				return w, &total
+			}
+
+			encPath := input + ".eddy"
+			src, err := os.Open(input)
+			require.NoError(t, err)
+			encProg, encTotal := assertAllZero(t, size)
+			require.NoError(t, EncryptFile(src, encPath, password, false, encProg))
+			require.NoError(t, src.Close())
+			require.Equal(t, size, *encTotal)
+
+			decSrc, err := os.Open(encPath)
+			require.NoError(t, err)
+			decProg, decTotal := assertAllZero(t, size)
+			outPath := filepath.Join(dir, "decrypted.bin")
+			require.NoError(t, DecryptFile(decSrc, outPath, password, false, false, decProg))
+			require.NoError(t, decSrc.Close())
+			require.Equal(t, size, *decTotal)
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			require.Equal(t, plaintext, got)
+		})
+	}
+}
+
 func BenchmarkDecryptFile(b *testing.B) {
 	const size = 64 * 1024 * 1024
 	dir := b.TempDir()

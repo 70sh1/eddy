@@ -121,7 +121,7 @@ If no password (empty one) was provided during encryption (this includes lack of
 - _eddy_ doesn't use any methods to increase the resilience of a file, such as error correction code. Therefore, regular backups of important files are recommended.
 
 ## Tips & notes
-- The maximum file size is **256 GiB**.
+- The maximum file size is **256 GiB - 64 bytes**.
 - It is safe to rename any files that are encrypted with _eddy_. This means that decryption does not require `.eddy` in the file name.
 
 

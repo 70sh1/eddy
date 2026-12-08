@@ -314,3 +314,116 @@ func TestDecryptRenamedFileToDifferentDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ciphertext, actual)
 }
+
+func TestEncryptFileRejectsInputAsOutput(t *testing.T) {
+	dir := t.TempDir()
+	plaintext := []byte("sensitive input")
+
+	cases := []struct {
+		name   string
+		output func(*testing.T, string) string
+	}{
+		{"same path", func(t *testing.T, input string) string { return input }},
+		{"hard link", func(t *testing.T, input string) string {
+			output := filepath.Join(filepath.Dir(input), "alias.eddy")
+			require.NoError(t, os.Link(input, output))
+			return output
+		}},
+		{"symlink", func(t *testing.T, input string) string {
+			output := filepath.Join(filepath.Dir(input), "sym.eddy")
+			if err := os.Symlink(input, output); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			return output
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := filepath.Join(dir, tc.name+".txt")
+			require.NoError(t, os.WriteFile(input, plaintext, 0o600))
+			output := tc.output(t, input)
+			source, err := os.Open(input)
+			require.NoError(t, err)
+			defer source.Close()
+
+			err = EncryptFile(source, output, password, true, io.Discard)
+			require.ErrorContains(t, err, "input and output refer to the same file")
+			actual, err := os.ReadFile(input)
+			require.NoError(t, err)
+			require.Equal(t, plaintext, actual)
+		})
+	}
+}
+
+func TestBufferPoolAndArenaZeroing(t *testing.T) {
+	bp := getBuf(mediumChunk)
+	backing := *bp
+	for i := range backing {
+		backing[i] = 0xAB
+	}
+	putBuf(bp)
+	for i, b := range backing {
+		if b != 0 {
+			t.Fatalf("pooled buffer byte %d was not zeroed: %x", i, b)
+		}
+	}
+
+	heapArena := allocHeapFallback(4096)
+	rawAlias := heapArena.raw
+	for i := range rawAlias {
+		rawAlias[i] = 0xCD
+	}
+	heapArena.release()
+	for i, b := range rawAlias {
+		if b != 0 {
+			t.Fatalf("heap arena byte %d was not zeroed: %x", i, b)
+		}
+	}
+
+	mappedArena := allocOffHeap(4096)
+	for i := range mappedArena.raw {
+		mappedArena.raw[i] = 0xEF
+	}
+	mappedArena.release()
+	require.Nil(t, mappedArena.raw)
+	require.Nil(t, mappedArena.words)
+}
+
+func TestPayloadSizeLimitRejectedBeforeKDF(t *testing.T) {
+	dir := t.TempDir()
+	oversized := filepath.Join(dir, "huge.bin")
+	f, err := os.Create(oversized)
+	require.NoError(t, err)
+	if err := f.Truncate(MaxPayloadSize + 1); err != nil {
+		f.Close()
+		t.Skipf("sparse file > 256 GiB unsupported on this filesystem: %v", err)
+	}
+	require.NoError(t, f.Close())
+
+	src, err := os.Open(oversized)
+	require.NoError(t, err)
+	err = EncryptFile(src, oversized+".eddy", password, true, io.Discard)
+	require.NoError(t, src.Close())
+	require.ErrorIs(t, err, ErrFileTooLarge)
+
+	oversizedEnc := filepath.Join(dir, "huge.eddy")
+	ef, err := os.Create(oversizedEnc)
+	require.NoError(t, err)
+	_, err = ef.Write(make([]byte, headerLen))
+	require.NoError(t, err)
+	if err := ef.Truncate(headerLen + MaxPayloadSize + 1); err != nil {
+		ef.Close()
+		t.Skipf("sparse file > 256 GiB unsupported on this filesystem: %v", err)
+	}
+	require.NoError(t, ef.Close())
+
+	decSrc, err := os.Open(oversizedEnc)
+	require.NoError(t, err)
+	err = DecryptFile(decSrc, filepath.Join(dir, "out.bin"), password, false, true, io.Discard)
+	require.NoError(t, decSrc.Close())
+	require.ErrorIs(t, err, ErrFileTooLarge)
+
+	tmpFiles, err := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	require.NoError(t, err)
+	require.Empty(t, tmpFiles)
+}

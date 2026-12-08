@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/70sh1/eddy/core"
 	"github.com/stretchr/testify/require"
@@ -228,6 +233,214 @@ func TestMaxMemoryCLI(t *testing.T) {
 			require.Equal(t, 1, exitErr.ExitCode())
 			require.Empty(t, stdout)
 			require.Contains(t, stderr, tc.want)
+		})
+	}
+}
+
+func TestCLIRejectsInvalidDecryptionFilenamesAndSameFile(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	run := func(extra []string, args ...string) (string, string, error) {
+		t.Helper()
+		commandArgs := append([]string{"-test.run=^TestHeadlessCLIHelper$", "--", "-n"}, extra...)
+		cmd := exec.Command(executable, append(commandArgs, args...)...)
+		cmd.Env = append(os.Environ(), "EDDY_TEST_HEADLESS_HELPER=1")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "out")
+	subDir := filepath.Join(dir, "secrets")
+	require.NoError(t, os.Mkdir(outDir, 0o700))
+	require.NoError(t, os.Mkdir(subDir, 0o700))
+
+	for _, name := range []string{".eddy", "..eddy", "...eddy"} {
+		inPath := filepath.Join(subDir, name)
+		require.NoError(t, os.WriteFile(inPath, []byte("payload"), 0o600))
+
+		for _, flags := range [][]string{
+			{"-o", outDir},
+			{"-w", "-o", outDir},
+			{},
+			{"-w"},
+		} {
+			// No password provided: must fail before prompting.
+			_, stderr, err := run(flags, "d", inPath)
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, 1, exitErr.ExitCode())
+			require.Contains(t, stderr, "invalid output filename")
+		}
+	}
+	entries, err := os.ReadDir(outDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	// Renamed encrypted file decrypted without -o must fail with same-file error
+	// before prompting, both with and without -w.
+	renamed := filepath.Join(dir, "renamed-backup")
+	require.NoError(t, os.WriteFile(renamed, []byte("encrypted-data"), 0o600))
+	for _, flags := range [][]string{{}, {"-w"}} {
+		_, stderr, err := run(flags, "d", renamed)
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Contains(t, stderr, "input and output refer to the same file")
+		require.NotContains(t, stderr, "use -w to overwrite")
+	}
+
+	// When all outputs already exist without -w, fail before prompting and
+	// format each line cleanly without redundant "file already exists".
+	f1 := filepath.Join(dir, "randomfile.img")
+	f2 := filepath.Join(dir, "randomfile2.img")
+	for _, p := range []string{f1, f2, f1 + ".eddy", f2 + ".eddy"} {
+		require.NoError(t, os.WriteFile(p, []byte("data"), 0o600))
+	}
+	stdout, stderr, err := run(nil, "e", f1, f2)
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, 1, exitErr.ExitCode())
+	require.Empty(t, stdout)
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	require.Len(t, lines, 2)
+	require.Equal(t, "ERROR: "+f1+": output already exists (use -w to overwrite)", lines[0])
+	require.Equal(t, "ERROR: "+f2+": output already exists (use -w to overwrite)", lines[1])
+}
+
+func TestCLIPasswordAndFlagLoopholes(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	input := filepath.Join(dir, "secret.txt")
+	require.NoError(t, os.WriteFile(input, []byte("top secret"), 0o600))
+
+	run := func(extra []string, args ...string) (string, string, error) {
+		t.Helper()
+		commandArgs := append([]string{"-test.run=^TestHeadlessCLIHelper$", "--", "-n"}, extra...)
+		cmd := exec.Command(executable, append(commandArgs, args...)...)
+		cmd.Env = append(os.Environ(), "EDDY_TEST_HEADLESS_HELPER=1")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	cases := []struct {
+		name  string
+		flags []string
+		args  []string
+		want  string
+	}{
+		{"empty unsafe-password encrypt", []string{"--unsafe-password", ""}, []string{"e", input}, "--unsafe-password must not be empty"},
+		{"empty unsafe-password encrypt with -g", []string{"--unsafe-password", "", "-g", "6"}, []string{"e", input}, "--unsafe-password must not be empty"},
+		{"empty unsafe-password decrypt", []string{"--unsafe-password", ""}, []string{"d", input + ".eddy"}, "--unsafe-password must not be empty"},
+		{"zero passgenlen", []string{"-g", "0"}, []string{"e", input}, "length less than 6 is not secure"},
+		{"negative passgenlen", []string{"-g", "-3"}, []string{"e", input}, "length less than 6 is not secure"},
+		{"short passgenlen with unsafe-password", []string{"-g", "3", "--unsafe-password", "pw"}, []string{"e", input}, "length less than 6 is not secure"},
+		{"conflicting passgenlen and unsafe-password", []string{"-g", "6", "--unsafe-password", "pw"}, []string{"e", input}, "cannot use --passgenlen together with --unsafe-password"},
+		{"empty path in multi-arg batch", []string{"--unsafe-password", "pw"}, []string{"e", "", input}, "empty path is not allowed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := run(tc.flags, tc.args...)
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, 1, exitErr.ExitCode())
+			require.Empty(t, stdout)
+			require.Contains(t, stderr, tc.want)
+			require.NoFileExists(t, input+".eddy")
+		})
+	}
+}
+
+func TestProcessBatchRecoversWorkerPanic(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.txt")
+	second := filepath.Join(dir, "second.txt")
+	require.NoError(t, os.WriteFile(first, []byte("one"), 0o600))
+	require.NoError(t, os.WriteFile(second, []byte("two"), 0o600))
+
+	err := processBatch(
+		context.Background(),
+		[]string{first, second},
+		[]string{first + ".eddy", second + ".eddy"},
+		false, true, 0, "🔒",
+		func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
+			if out == first+".eddy" {
+				panic("simulated worker panic")
+			}
+			return p.EncryptFile(src, out, "password", false, w)
+		},
+	)
+	require.ErrorContains(t, err, "simulated worker panic")
+	require.NoFileExists(t, first+".eddy")
+	require.FileExists(t, second+".eddy")
+}
+
+func TestCLISignalCleansUpTempFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal delivery test")
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "big.bin")
+	// Large enough that decryption streams to a temp file we can interrupt.
+	f, err := os.Create(plain)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(128<<20))
+	require.NoError(t, f.Close())
+
+	enc := plain + ".eddy"
+	src, err := os.Open(plain)
+	require.NoError(t, err)
+	require.NoError(t, core.EncryptFile(src, enc, "password", false, io.Discard))
+	require.NoError(t, src.Close())
+
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			outDir := t.TempDir()
+			cmd := exec.Command(executable, "-test.run=^TestHeadlessCLIHelper$", "--", "-n", "--unsafe-password", "password", "-o", outDir, "d", enc)
+			cmd.Env = append(os.Environ(), "EDDY_TEST_HEADLESS_HELPER=1", "GOMAXPROCS=1")
+			require.NoError(t, cmd.Start())
+
+			// Poll briefly until a temp file appears (or the command exits early).
+			deadline := time.Now().Add(5 * time.Second)
+			sent := false
+			for time.Now().Before(deadline) {
+				tmps, _ := filepath.Glob(filepath.Join(outDir, "*.tmp"))
+				if len(tmps) > 0 {
+					require.NoError(t, cmd.Process.Signal(sig))
+					sent = true
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if !sent {
+				// Fast machine finished before we observed a temp file; still ensure clean state.
+				_ = cmd.Process.Signal(sig)
+			}
+			err := cmd.Wait()
+			if sent {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				wantCode := 130
+				if sig == syscall.SIGTERM {
+					wantCode = 143
+				}
+				require.Equal(t, wantCode, exitErr.ExitCode())
+			}
+
+			tmps, err := filepath.Glob(filepath.Join(outDir, "*.tmp"))
+			require.NoError(t, err)
+			require.Empty(t, tmps, "interrupted process must clean up temp files")
 		})
 	}
 }

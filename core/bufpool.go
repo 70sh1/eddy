@@ -41,6 +41,7 @@ func putBuf(bp *[]byte) {
 	if bp == nil {
 		return
 	}
+	clear(*bp)
 	switch cap(*bp) {
 	case mediumChunk:
 		*bp = (*bp)[:mediumChunk]

@@ -44,12 +44,11 @@ func (b *offHeapBuf) release() {
 	b.raw = nil
 	b.words = nil
 	b.mapped = false
+	clear(raw)
 	if mapped {
 		addr := uintptr(unsafe.Pointer(&raw[0]))
 		_ = windows.VirtualFree(addr, 0, windows.MEM_RELEASE)
-		return
 	}
-	clear(raw)
 }
 
 func systemMemoryBytes() uint64 {

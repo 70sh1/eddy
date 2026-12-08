@@ -98,7 +98,7 @@ func TestCommitOutput(t *testing.T) {
 			} else {
 				err := CheckOutputAvailable(output, false)
 				require.ErrorIs(t, err, os.ErrExist)
-				require.ErrorContains(t, err, "use -w")
+				require.EqualError(t, err, "output already exists (use -w to overwrite)")
 			}
 			file, err := os.CreateTemp(dir, "*.tmp")
 			require.NoError(t, err)
@@ -294,4 +294,49 @@ func TestCheckDistinctOutputsZeroDiskASCIIFastPath(t *testing.T) {
 
 	// Exact duplicate must still be caught without touching disk.
 	require.ErrorContains(t, CheckDistinctOutputs([]string{paths[0], paths[1], paths[0]}), "duplicate output destinations")
+}
+
+func TestTrackTempPathAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	trackedFile := filepath.Join(dir, "staged.tmp")
+	trackedDir := filepath.Join(dir, ".eddy-check-123")
+	untrackedFile := filepath.Join(dir, "keep.txt")
+
+	require.NoError(t, os.WriteFile(trackedFile, []byte("secret"), 0o600))
+	require.NoError(t, os.Mkdir(trackedDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(trackedDir, "probe"), nil, 0o600))
+	require.NoError(t, os.WriteFile(untrackedFile, []byte("keep"), 0o600))
+
+	_ = TrackTempPath(trackedFile)
+	_ = TrackTempPath(trackedDir)
+	untrackKeep := TrackTempPath(untrackedFile)
+	untrackKeep()
+
+	CleanupTrackedPaths()
+
+	require.NoFileExists(t, trackedFile)
+	require.NoDirExists(t, trackedDir)
+	require.FileExists(t, untrackedFile)
+}
+
+func TestSameExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	require.NoError(t, os.WriteFile(a, []byte("a"), 0o600))
+	require.NoError(t, os.WriteFile(b, []byte("b"), 0o600))
+
+	require.True(t, SameExistingFile(a, a))
+	require.False(t, SameExistingFile(a, b))
+	require.False(t, SameExistingFile(a, filepath.Join(dir, "missing")))
+	require.False(t, SameExistingFile(dir, dir))
+
+	hard := filepath.Join(dir, "hard")
+	require.NoError(t, os.Link(a, hard))
+	require.True(t, SameExistingFile(a, hard))
+
+	sym := filepath.Join(dir, "sym")
+	if err := os.Symlink(a, sym); err == nil {
+		require.True(t, SameExistingFile(a, sym))
+	}
 }

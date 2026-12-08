@@ -26,11 +26,10 @@ func (b *offHeapBuf) release() {
 	b.raw = nil
 	b.words = nil
 	b.mapped = false
+	clear(raw)
 	if mapped {
 		_ = unix.Munmap(raw)
-		return
 	}
-	clear(raw)
 }
 
 func systemMemoryBytes() uint64 {
