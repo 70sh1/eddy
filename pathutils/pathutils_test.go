@@ -125,6 +125,20 @@ func TestCleanAndCheckPathsError(t *testing.T) {
 			"empty path sequence",
 		},
 		{
+			[]string{},
+			nil,
+			"",
+			"",
+			"empty path sequence",
+		},
+		{
+			[]string{"file1", ""},
+			nil,
+			"",
+			"",
+			"empty path is not allowed",
+		},
+		{
 			[]string{"C:\\something.txt", "H:/qq", "a"},
 			nil,
 			"this-dir-doesnt-exist",
