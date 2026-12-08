@@ -7,6 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/70sh1/eddy/core"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,4 +100,26 @@ func TestBatchesContinueAfterWorkerFailures(t *testing.T) {
 	temporary, err := filepath.Glob(filepath.Join(dir, "*.tmp"))
 	require.NoError(t, err)
 	require.Empty(t, temporary)
+}
+
+func TestScheduleBatchLargestFirstAndMissingPriority(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.bin")
+	medium := filepath.Join(dir, "medium.bin")
+	large := filepath.Join(dir, "large.bin")
+	missing := filepath.Join(dir, "missing.bin")
+
+	require.NoError(t, os.WriteFile(small, make([]byte, 100), 0o600))
+	require.NoError(t, os.WriteFile(medium, make([]byte, 4096), 0o600))
+	f, err := os.Create(large)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(core.LargeFileThreshold+1024))
+	require.NoError(t, f.Close())
+
+	paths := []string{small, medium, missing, large}
+	order, isLarge, largeCount := scheduleBatch(paths)
+
+	require.Equal(t, []int{2, 3, 1, 0}, order)
+	require.Equal(t, []bool{false, false, false, true}, isLarge)
+	require.Equal(t, 1, largeCount)
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -268,4 +269,244 @@ func TestPipelineFileFailuresPreserveOutput(t *testing.T) {
 			require.Empty(t, temporary)
 		})
 	}
+}
+
+func TestSmallFileFastPathAndPreKDFFailFast(t *testing.T) {
+	sizes := []int{0, 1, 24, 256 << 10, smallFileMax, smallFileMax + 1}
+	for _, sz := range sizes {
+		t.Run(fmt.Sprintf("size=%d", sz), func(t *testing.T) {
+			dir := t.TempDir()
+			in := filepath.Join(dir, "in.bin")
+			plain := patternData(sz)
+			require.NoError(t, os.WriteFile(in, plain, 0o600))
+
+			src, err := os.Open(in)
+			require.NoError(t, err)
+			encPath := in + ".eddy"
+			require.NoError(t, EncryptFile(src, encPath, password, false, io.Discard))
+			require.NoError(t, src.Close())
+
+			// Wrong password on small file must fail in RAM without touching output or leaving temp files.
+			decDir := t.TempDir()
+			outPath := filepath.Join(decDir, "out.bin")
+			encSrc, err := os.Open(encPath)
+			require.NoError(t, err)
+			err = DecryptFile(encSrc, outPath, "wrong-password", false, false, io.Discard)
+			require.ErrorContains(t, err, "incorrect password")
+			require.NoError(t, encSrc.Close())
+			entries, err := os.ReadDir(decDir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+
+			// Correct password decrypts identically.
+			encSrc, err = os.Open(encPath)
+			require.NoError(t, err)
+			require.NoError(t, DecryptFile(encSrc, outPath, password, false, false, io.Discard))
+			require.NoError(t, encSrc.Close())
+			actual, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			require.Equal(t, plain, actual)
+		})
+	}
+
+	// Truncated header (< headerLen) must fail pre-KDF.
+	dir := t.TempDir()
+	short := filepath.Join(dir, "short.eddy")
+	require.NoError(t, os.WriteFile(short, make([]byte, headerLen-1), 0o600))
+	f, err := os.Open(short)
+	require.NoError(t, err)
+	defer f.Close()
+	err = DecryptFile(f, filepath.Join(dir, "out"), password, false, false, io.Discard)
+	require.ErrorContains(t, err, "failed to read MAC tag")
+}
+
+func TestSmallFileGrowthSpillFallback(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "growing.bin")
+	require.NoError(t, os.WriteFile(in, patternData(128), 0o600))
+
+	src, err := os.Open(in)
+	require.NoError(t, err)
+	defer src.Close()
+
+	// Append data after Stat() saw <= smallFileMax? Re-open after appending while keeping offset at 0?
+	// Even simpler: seek offset 0 after opening with small initial file, then append > smallFileMax before EncryptFile!
+	extra := patternData(smallFileMax + 1024)
+	fWrite, err := os.OpenFile(in, os.O_WRONLY|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	_, err = fWrite.Write(extra)
+	require.NoError(t, err)
+	require.NoError(t, fWrite.Close())
+
+	encPath := in + ".eddy"
+	require.NoError(t, EncryptFile(src, encPath, password, false, io.Discard))
+
+	encSrc, err := os.Open(encPath)
+	require.NoError(t, err)
+	defer encSrc.Close()
+	decPath := filepath.Join(dir, "dec.bin")
+	require.NoError(t, DecryptFile(encSrc, decPath, password, false, false, io.Discard))
+	got, err := os.ReadFile(decPath)
+	require.NoError(t, err)
+	require.Equal(t, extra, got)
+}
+
+func TestBatchMixedWorkloadAndUniqueSalts(t *testing.T) {
+	dir := t.TempDir()
+	sizes := []int{256, 4096, 128 << 10, LargeFileThreshold + 4096}
+	inputs := make([]string, len(sizes))
+	plains := make([][]byte, len(sizes))
+	for i, sz := range sizes {
+		p := filepath.Join(dir, fmt.Sprintf("f%d.bin", i))
+		data := patternData(sz)
+		require.NoError(t, os.WriteFile(p, data, 0o600))
+		inputs[i] = p
+		plains[i] = data
+	}
+
+	batch := NewBatch(len(inputs), 1, WithMaxMemory(64<<20))
+	defer batch.Close()
+	proc := batch.Processor()
+
+	salts := make(map[string]struct{}, len(inputs))
+	for i, p := range inputs {
+		src, err := os.Open(p)
+		require.NoError(t, err)
+		out := p + ".eddy"
+		require.NoError(t, proc.EncryptFile(src, out, password, false, io.Discard))
+		require.NoError(t, src.Close())
+		batch.FileDone(sizes[i] >= LargeFileThreshold)
+
+		hdr := make([]byte, headerLen)
+		ef, err := os.Open(out)
+		require.NoError(t, err)
+		_, err = io.ReadFull(ef, hdr)
+		require.NoError(t, err)
+		require.NoError(t, ef.Close())
+		saltKey := string(hdr[12:28])
+		require.NotContains(t, salts, saltKey, "every file in a batch must have a unique random scrypt salt")
+		salts[saltKey] = struct{}{}
+	}
+
+	decBatch := NewBatch(len(inputs), 1, WithMaxMemory(64<<20))
+	defer decBatch.Close()
+	decProc := decBatch.Processor()
+	for i, p := range inputs {
+		src, err := os.Open(p + ".eddy")
+		require.NoError(t, err)
+		decOut := filepath.Join(dir, fmt.Sprintf("dec%d.bin", i))
+		require.NoError(t, decProc.DecryptFile(src, decOut, password, false, false, io.Discard))
+		require.NoError(t, src.Close())
+		decBatch.FileDone(sizes[i] >= LargeFileThreshold)
+
+		got, err := os.ReadFile(decOut)
+		require.NoError(t, err)
+		require.Equal(t, plains[i], got)
+	}
+}
+
+func TestMidFilePipelinePromotion(t *testing.T) {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+
+	const cutoff = 2 * pipelineChunk
+	const payloadSize = 5*pipelineChunk + 13
+
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "big.bin")
+	plain := patternData(payloadSize)
+	require.NoError(t, os.WriteFile(inPath, plain, 0o600))
+
+	encPath := inPath + ".eddy"
+	runOp := func(mode string) {
+		t.Run(mode, func(t *testing.T) {
+			// Two large files under GOMAXPROCS=2 starts serial (2 > 2/2).
+			batch := NewBatch(1, 2, WithMaxMemory(64<<20))
+			defer batch.Close()
+
+			var promoted atomic.Bool
+			var released atomic.Bool
+			proc := batch.Processor()
+			proc.minSize = cutoff
+			proc.onPromote = func() { promoted.Store(true) }
+
+			progress := writerFunc(func(b []byte) (int, error) {
+				// Simulate the sibling large file finishing after chunk 0.
+				if released.CompareAndSwap(false, true) {
+					batch.FileDone(true)
+				}
+				return len(b), nil
+			})
+
+			switch mode {
+			case "encrypt":
+				src, err := os.Open(inPath)
+				require.NoError(t, err)
+				defer src.Close()
+				require.NoError(t, proc.EncryptFile(src, encPath, password, true, progress))
+			case "decrypt":
+				src, err := os.Open(encPath)
+				require.NoError(t, err)
+				defer src.Close()
+				outPath := filepath.Join(dir, "dec.bin")
+				require.NoError(t, proc.DecryptFile(src, outPath, password, false, true, progress))
+				got, err := os.ReadFile(outPath)
+				require.NoError(t, err)
+				require.Equal(t, plain, got)
+			case "force_decrypt":
+				src, err := os.Open(encPath)
+				require.NoError(t, err)
+				defer src.Close()
+				outPath := filepath.Join(dir, "dec_force.bin")
+				require.NoError(t, proc.DecryptFile(src, outPath, password, true, true, progress))
+				got, err := os.ReadFile(outPath)
+				require.NoError(t, err)
+				require.Equal(t, plain, got)
+			}
+			require.True(t, released.Load())
+			require.True(t, promoted.Load(), "expected mid-file pipeline promotion once sibling large file finished")
+			batch.FileDone(true)
+		})
+	}
+
+	runOp("encrypt")
+	runOp("decrypt")
+	runOp("force_decrypt")
+
+	// When remaining bytes drop below cutoff, stay serial without promoting.
+	t.Run("below_cutoff_no_promote", func(t *testing.T) {
+		smallBig := filepath.Join(dir, "border.bin")
+		borderPlain := patternData(cutoff + 100)
+		require.NoError(t, os.WriteFile(smallBig, borderPlain, 0o600))
+		batch := NewBatch(1, 2, WithMaxMemory(64<<20))
+		defer batch.Close()
+		var promoted atomic.Bool
+		var writes int
+		proc := batch.Processor()
+		proc.minSize = cutoff
+		proc.onPromote = func() { promoted.Store(true) }
+		progress := writerFunc(func(b []byte) (int, error) {
+			writes++
+			if writes == 2 {
+				batch.FileDone(true)
+			}
+			return len(b), nil
+		})
+		src, err := os.Open(smallBig)
+		require.NoError(t, err)
+		defer src.Close()
+		out := smallBig + ".eddy"
+		require.NoError(t, proc.EncryptFile(src, out, password, true, progress))
+		require.False(t, promoted.Load())
+		batch.FileDone(true)
+
+		decSrc, err := os.Open(out)
+		require.NoError(t, err)
+		defer decSrc.Close()
+		decOut := filepath.Join(dir, "border_dec.bin")
+		require.NoError(t, DecryptFile(decSrc, decOut, password, false, true, io.Discard))
+		got, err := os.ReadFile(decOut)
+		require.NoError(t, err)
+		require.Equal(t, borderPlain, got)
+	})
 }

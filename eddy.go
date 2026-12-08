@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +78,11 @@ func main() {
 				Name:  "unsafe-password",
 				Usage: "replace password prompt with the provided `PASSWORD`",
 			},
+			&cli.StringFlag{
+				Name:    "max-memory",
+				Aliases: []string{"m"},
+				Usage:   "limit key derivation memory (e.g. 128M, 256MiB, 1G; min 16M)",
+			},
 		},
 		Commands: []*cli.Command{
 			{
@@ -108,6 +116,20 @@ func printDoneMessage(startTime time.Time, noEmojiAndColor bool) {
 	fmt.Printf("%sDone in %v\n", ui.Emoji("✨ ", noEmojiAndColor), deltaTime)
 }
 
+func parseMaxMemory(raw string) (int64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	n, err := format.ParseSize(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --max-memory value %q: %w", raw, err)
+	}
+	if n < core.MinKDFMemory {
+		return 0, fmt.Errorf("--max-memory must be at least 16MiB (got %q)", raw)
+	}
+	return n, nil
+}
+
 func encrypt(cCtx *cli.Context) error {
 	var err error
 
@@ -116,6 +138,10 @@ func encrypt(cCtx *cli.Context) error {
 	passGenLen := cCtx.Int("passgenlen")
 	noEmojiAndColor := cCtx.Bool("no-emoji")
 	password := cCtx.String("unsafe-password")
+	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
+	if err != nil {
+		return err
+	}
 	paths := append(cCtx.Args().Tail(), cCtx.Args().First())
 
 	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
@@ -144,7 +170,7 @@ func encrypt(cCtx *cli.Context) error {
 		)
 	}
 
-	err = encryptFiles(paths, outputs, password, overwrite, noEmojiAndColor)
+	err = encryptFilesWithMemory(paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
 	if err != nil {
 		return err
 	}
@@ -172,71 +198,134 @@ func outputPaths(paths []string, outputDir string, mode core.Mode) ([]string, er
 	return outputs, nil
 }
 
-// Acquire a slot before launching each worker so waiting files do not hold
-// goroutines, open files, or processing buffers. The limit is fixed per batch.
+// Run a fixed worker pool capped at GOMAXPROCS so large batches do not spawn
+// excess goroutines.
 func runFileWorkers(count int, process func(int)) {
+	if count <= 0 {
+		return
+	}
+	workers := min(count, max(1, runtime.GOMAXPROCS(0)))
+	var next atomic.Int64
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, min(count, runtime.GOMAXPROCS(0)))
-	wg.Add(count)
-	for i := range count {
-		slots <- struct{}{}
+	wg.Add(workers)
+	for range workers {
 		go func() {
 			defer wg.Done()
-			defer func() { <-slots }()
-			process(i)
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= count {
+					return
+				}
+				process(i)
+			}
 		}()
 	}
 	wg.Wait()
 }
 
-func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAndColor bool) error {
-	fileErrors := make([]error, len(paths))
-	var remaining atomic.Int64
-	remaining.Store(int64(len(paths)))
+// Order files largest-first (with missing/unreadable entries prioritized so errors
+// surface early) to prevent long large-file tails after small files finish.
+func scheduleBatch(paths []string) (order []int, large []bool, largeCount int) {
+	type entry struct {
+		idx  int
+		size int64
+	}
+	entries := make([]entry, len(paths))
+	large = make([]bool, len(paths))
+	for i, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			entries[i] = entry{idx: i, size: math.MaxInt64}
+			continue
+		}
+		sz := info.Size()
+		entries[i] = entry{idx: i, size: sz}
+		if !info.IsDir() && sz >= core.LargeFileThreshold {
+			large[i] = true
+			largeCount++
+		}
+	}
+	slices.SortStableFunc(entries, func(a, b entry) int {
+		return cmp.Compare(b.size, a.size)
+	})
+	order = make([]int, len(paths))
+	for i, e := range entries {
+		order[i] = e.idx
+	}
+	return order, large, largeCount
+}
 
-	barPool, pbars := ui.NewBarPool(paths, noEmojiAndColor)
-	if err := barPool.Start(); err != nil {
+func processBatch(
+	paths, outputs []string,
+	overwrite, noEmojiAndColor bool,
+	maxMemory int64,
+	successEmoji string,
+	op func(core.FileProcessor, *os.File, string, io.Writer) error,
+) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	order, large, largeCount := scheduleBatch(paths)
+	var opts []core.BatchOption
+	if maxMemory > 0 {
+		opts = append(opts, core.WithMaxMemory(maxMemory))
+	}
+	batch := core.NewBatch(len(paths), largeCount, opts...)
+	defer batch.Close()
+
+	progress := ui.NewBatchProgress(paths, noEmojiAndColor)
+	if err := progress.Start(); err != nil {
 		return err
 	}
+	defer progress.Stop()
 
-	runFileWorkers(len(paths), func(i int) {
-		defer remaining.Add(-1)
-		bar := pbars[i]
+	fileErrors := make([]error, len(paths))
+	proc := batch.Processor()
+
+	runFileWorkers(len(paths), func(slot int) {
+		i := order[slot]
 		pathIn := paths[i]
-		defer bar.Finish()
 		pathOut := outputs[i]
+		isLarge := large[i]
+
 		if err := pathutils.CheckOutputAvailable(pathOut, overwrite); err != nil {
+			batch.SkipFile(isLarge)
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
+			progress.Fail(i, err)
 			return
 		}
 		source, size, err := pathutils.OpenAndGetSize(pathIn)
 		if err != nil {
+			batch.SkipFile(isLarge)
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
+			progress.Fail(i, err)
 			return
 		}
 		defer source.Close()
+		defer batch.FileDone(isLarge)
 
-		bar.SetTotal(size)
-		bar.Set("filesize", format.FormatSize(size))
-		barWriter := bar.NewProxyWriter(io.Discard)
-
-		processor := core.NewFileProcessor(min(int(remaining.Load()), runtime.GOMAXPROCS(0)))
-		if err := processor.EncryptFile(source, pathOut, password, overwrite, barWriter); err != nil {
+		progress.SetSize(i, size)
+		if err := op(proc, source, pathOut, progress.Writer(i)); err != nil {
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
+			progress.Fail(i, err)
 			return
 		}
-
-		bar.SetCurrent(bar.Total())
-		bar.Set("status", ui.Emoji("🔒", noEmojiAndColor))
+		progress.Done(i, successEmoji)
 	})
-	barPool.Stop()
+
+	progress.Stop()
 	return errors.Join(fileErrors...)
 }
 
-//
+func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAndColor bool) error {
+	return encryptFilesWithMemory(paths, outputs, password, overwrite, noEmojiAndColor, 0)
+}
+
+func encryptFilesWithMemory(paths, outputs []string, password string, overwrite, noEmojiAndColor bool, maxMemory int64) error {
+	return processBatch(paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔒", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
+		return p.EncryptFile(src, out, password, overwrite, w)
+	})
+}
 
 func decrypt(cCtx *cli.Context) error {
 	var err error
@@ -246,6 +335,10 @@ func decrypt(cCtx *cli.Context) error {
 	overwrite := cCtx.Bool("overwrite")
 	noEmojiAndColor := cCtx.Bool("no-emoji")
 	password := cCtx.String("unsafe-password")
+	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
+	if err != nil {
+		return err
+	}
 	paths := append(cCtx.Args().Tail(), cCtx.Args().First())
 
 	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
@@ -263,7 +356,7 @@ func decrypt(cCtx *cli.Context) error {
 	}
 
 	startTime := time.Now()
-	err = decryptFiles(paths, outputs, password, overwrite, force, noEmojiAndColor)
+	err = decryptFilesWithMemory(paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
 	if err != nil {
 		return err
 	}
@@ -273,51 +366,13 @@ func decrypt(cCtx *cli.Context) error {
 }
 
 func decryptFiles(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool) error {
-	fileErrors := make([]error, len(paths))
-	var remaining atomic.Int64
-	remaining.Store(int64(len(paths)))
+	return decryptFilesWithMemory(paths, outputs, password, overwrite, force, noEmojiAndColor, 0)
+}
 
-	barPool, pbars := ui.NewBarPool(paths, noEmojiAndColor)
-	if err := barPool.Start(); err != nil {
-		return err
-	}
-
-	runFileWorkers(len(paths), func(i int) {
-		defer remaining.Add(-1)
-		bar := pbars[i]
-		pathIn := paths[i]
-		defer bar.Finish()
-		pathOut := outputs[i]
-		if err := pathutils.CheckOutputAvailable(pathOut, overwrite); err != nil {
-			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
-			return
-		}
-		source, size, err := pathutils.OpenAndGetSize(pathIn)
-		if err != nil {
-			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
-			return
-		}
-		defer source.Close()
-
-		bar.SetTotal(size)
-		bar.Set("filesize", format.FormatSize(size))
-		barWriter := bar.NewProxyWriter(io.Discard)
-
-		processor := core.NewFileProcessor(min(int(remaining.Load()), runtime.GOMAXPROCS(0)))
-		err = processor.DecryptFile(source, pathOut, password, force, overwrite, barWriter)
-		if err != nil {
-			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
-			ui.BarFail(bar, err, noEmojiAndColor)
-			return
-		}
-
-		bar.SetCurrent(bar.Total())
-		bar.Set("status", ui.Emoji("🔓", noEmojiAndColor))
+func decryptFilesWithMemory(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool, maxMemory int64) error {
+	return processBatch(paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔓", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
+		return p.DecryptFile(src, out, password, force, overwrite, w)
 	})
-	barPool.Stop()
-	return errors.Join(fileErrors...)
 }
 
 func generate(cCtx *cli.Context) error {

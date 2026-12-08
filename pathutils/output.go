@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 // CheckDistinctOutputs rejects destinations that name the same directory entry.
@@ -54,6 +56,87 @@ func CheckDistinctOutputs(paths []string) error {
 }
 
 func checkOutputNames(paths []string) error {
+	seen := make(map[string]struct{}, len(paths))
+	allASCII := true
+	for _, path := range paths {
+		base := filepath.Base(path)
+		if _, dup := seen[base]; dup {
+			return fmt.Errorf("duplicate output destinations are not allowed: %s", path)
+		}
+		seen[base] = struct{}{}
+		if allASCII && !isSafeASCIIBasename(base) {
+			allASCII = false
+		}
+	}
+
+	if allASCII {
+		counts := make(map[string]int, len(paths))
+		for _, path := range paths {
+			counts[asciiLower(filepath.Base(path))]++
+		}
+		var ambiguous []string
+		for _, path := range paths {
+			if counts[asciiLower(filepath.Base(path))] >= 2 {
+				ambiguous = append(ambiguous, path)
+			}
+		}
+		if len(ambiguous) == 0 {
+			return nil
+		}
+		return probeOutputNames(ambiguous)
+	}
+	return probeOutputNames(paths)
+}
+
+func isSafeASCIIBasename(base string) bool {
+	if base == "" {
+		return false
+	}
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if c < 0x20 || c >= 0x80 || c == '/' || c == '\\' {
+			return false
+		}
+		if runtime.GOOS == "windows" && (c == '~' || c == ':') {
+			return false
+		}
+	}
+	if runtime.GOOS == "windows" {
+		last := base[len(base)-1]
+		if last == '.' || last == ' ' {
+			return false
+		}
+		stem := base
+		if dot := strings.IndexByte(base, '.'); dot >= 0 {
+			stem = base[:dot]
+		}
+		switch strings.ToUpper(stem) {
+		case "CON", "PRN", "AUX", "NUL",
+			"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+			"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func probeOutputNames(paths []string) error {
 	probe, err := os.MkdirTemp(filepath.Dir(paths[0]), ".eddy-check-*")
 	if err != nil {
 		return fmt.Errorf("checking output names: %w", err)

@@ -386,6 +386,214 @@ func TestPipelineCounterBoundaryAndPanicJoin(t *testing.T) {
 	}
 }
 
+func fixedPipeKeyNonce() ([]byte, []byte) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 11)
+	}
+	nonce := make([]byte, 12)
+	for i := range nonce {
+		nonce[i] = byte(i + 39)
+	}
+	return key, nonce
+}
+
+func TestParallelPipelineBoundariesAndModes(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
+	pool := newCryptPool(4)
+	defer pool.Close()
+
+	sizes := []int{0, 1, 63, 64, 65, 64<<10 + 17, 256 << 10, 512<<10 + 13}
+	for _, n := range sizes {
+		t.Run(fmt.Sprintf("size=%d", n), func(t *testing.T) {
+			plain := patternData(n)
+			wantCT, wantTag := canonicalPipeCiphertext(plain)
+
+			for _, p := range []*cryptPool{nil, pool} {
+				_, macEnc := fixedPipeState()
+				var ctOut bytes.Buffer
+				mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+					dst:          &ctOut,
+					src:          &fragmentedPipeReader{data: bytes.Clone(plain), step: 16384, emptyEvery: 5},
+					key:          key,
+					nonce:        nonce,
+					startCounter: 1,
+					mac:          macEnc,
+					decrypt:      false,
+					chunkSize:    256 << 10,
+					stripes:      4,
+					pool:         p,
+				}))
+				if !bytes.Equal(ctOut.Bytes(), wantCT) || !bytes.Equal(macEnc.Sum(nil), wantTag) {
+					t.Fatalf("encrypt mismatch size=%d", n)
+				}
+
+				// Authenticated decrypt
+				_, macDec := fixedPipeState()
+				var decOut bytes.Buffer
+				mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+					dst:          &decOut,
+					src:          &fragmentedPipeReader{data: bytes.Clone(wantCT), step: 16384, emptyEvery: 5},
+					key:          key,
+					nonce:        nonce,
+					startCounter: 1,
+					mac:          macDec,
+					decrypt:      true,
+					chunkSize:    256 << 10,
+					stripes:      4,
+					pool:         p,
+				}))
+				if !bytes.Equal(decOut.Bytes(), plain) || !bytes.Equal(macDec.Sum(nil), wantTag) {
+					t.Fatalf("decrypt mismatch size=%d", n)
+				}
+
+				// Forced decrypt (mac == nil)
+				var forceOut bytes.Buffer
+				mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+					dst:          &forceOut,
+					src:          &fragmentedPipeReader{data: bytes.Clone(wantCT), step: 16384, emptyEvery: 5},
+					key:          key,
+					nonce:        nonce,
+					startCounter: 1,
+					mac:          nil,
+					decrypt:      true,
+					chunkSize:    256 << 10,
+					stripes:      4,
+					pool:         p,
+				}))
+				if !bytes.Equal(forceOut.Bytes(), plain) {
+					t.Fatalf("force decrypt mismatch size=%d", n)
+				}
+			}
+		})
+	}
+}
+
+func TestParallelPipelineErrorsPanicAndCounterBoundary(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
+	for _, decrypt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {
+			failure := errors.New("injected failure")
+			secondFailure := errors.New("downstream failure")
+
+			t.Run("writer_panic", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					_, h := fixedPipeState()
+					var got any
+					func() {
+						defer func() { got = recover() }()
+						_ = copyParallelPipeline(parallelPipeConfig{
+							dst:          writerFunc(func(p []byte) (int, error) { panic(failure) }),
+							src:          bytes.NewReader(patternData(4096)),
+							key:          key,
+							nonce:        nonce,
+							startCounter: 1,
+							mac:          h,
+							decrypt:      decrypt,
+							chunkSize:    1024,
+							stripes:      2,
+						})
+					}()
+					synctest.Wait()
+					if got != failure {
+						t.Fatalf("panic identity lost: %v", got)
+					}
+				})
+			})
+
+			t.Run("counter_overflow", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					_, h := fixedPipeState()
+					var panicked any
+					func() {
+						defer func() { panicked = recover() }()
+						_ = copyParallelPipeline(parallelPipeConfig{
+							dst:          io.Discard,
+							src:          bytes.NewReader(patternData(65)),
+							key:          key,
+							nonce:        nonce,
+							startCounter: math.MaxUint32,
+							mac:          h,
+							decrypt:      decrypt,
+							chunkSize:    1024,
+							stripes:      1,
+						})
+					}()
+					synctest.Wait()
+					if panicked == nil || !strings.Contains(fmt.Sprint(panicked), "counter overflow") {
+						t.Fatalf("expected counter overflow panic, got %v", panicked)
+					}
+				})
+			})
+
+			t.Run("reader_and_writer_error", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					_, h := fixedPipeState()
+					data := patternData(256)
+					err := copyParallelPipeline(parallelPipeConfig{
+						dst:          writerFunc(func(p []byte) (int, error) { return 0, secondFailure }),
+						src:          pipeReadFn(func(p []byte) (int, error) { return copy(p, data), failure }),
+						key:          key,
+						nonce:        nonce,
+						startCounter: 1,
+						mac:          h,
+						decrypt:      decrypt,
+						chunkSize:    1024,
+						stripes:      1,
+					})
+					synctest.Wait()
+					if !errors.Is(err, failure) || !errors.Is(err, secondFailure) {
+						t.Fatalf("expected joined error, got %v", err)
+					}
+				})
+			})
+
+			for _, stage := range []string{"reader", "writer"} {
+				t.Run("goexit_"+stage, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ended := make(chan struct{})
+						returned := make(chan struct{}, 1)
+						var src io.Reader = bytes.NewReader(patternData(4096))
+						var dst io.Writer = io.Discard
+						if stage == "reader" {
+							src = pipeReadFn(func(p []byte) (int, error) { runtime.Goexit(); return 0, nil })
+						} else {
+							dst = writerFunc(func(p []byte) (int, error) { runtime.Goexit(); return 0, nil })
+						}
+						_, h := fixedPipeState()
+						go func() {
+							defer close(ended)
+							_ = copyParallelPipeline(parallelPipeConfig{
+								dst:          dst,
+								src:          src,
+								key:          key,
+								nonce:        nonce,
+								startCounter: 1,
+								mac:          h,
+								decrypt:      decrypt,
+								chunkSize:    1024,
+								stripes:      2,
+							})
+							returned <- struct{}{}
+						}()
+						synctest.Wait()
+						select {
+						case <-ended:
+						default:
+							t.Fatal("Goexit stranded a stage")
+						}
+						select {
+						case <-returned:
+							t.Fatal("Goexit became an ordinary return")
+						default:
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
 func TestPipelinePanicAndGoexitJoin(t *testing.T) {
 	for _, decrypt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {

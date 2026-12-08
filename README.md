@@ -46,6 +46,8 @@ Without `-w`, an existing output is preserved even if it appears while a file is
 
 `--unsafe-password` - replace interactive password prompt with the provided value. Intended for scripts/automation and reading password from environment variables. The "unsafe" prefix here is to indicate that the provided value will likely stay in the shell command history which is not safe.
 
+`--max-memory, -m` - limit key derivation scratch memory (e.g. `128M`, `256MiB`, `1G`; minimum `16M`). Lower values trade extra compute time for reduced peak memory on low-RAM systems or large batches.
+
 ### Examples
 ```
 # encrypt a text file

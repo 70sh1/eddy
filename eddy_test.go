@@ -172,3 +172,62 @@ func TestCLIRejectsDuplicateOutputsBeforeProcessing(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxMemoryCLI(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	input := filepath.Join(dir, "secret.txt")
+	plaintext := []byte("memory bounded encryption and decryption")
+	require.NoError(t, os.WriteFile(input, plaintext, 0o600))
+
+	run := func(extra []string, args ...string) (string, string, error) {
+		t.Helper()
+		commandArgs := append([]string{"-test.run=^TestHeadlessCLIHelper$", "--", "-n"}, extra...)
+		cmd := exec.Command(executable, append(commandArgs, args...)...)
+		cmd.Env = append(os.Environ(), "EDDY_TEST_HEADLESS_HELPER=1")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	// Encrypt with -m 16M (stride 4) and decrypt with default memory, then vice versa.
+	stdout, stderr, err := run([]string{"--unsafe-password", "password", "-m", "16M"}, "e", input)
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "Done in")
+
+	outDir := filepath.Join(dir, "out")
+	require.NoError(t, os.Mkdir(outDir, 0o700))
+	stdout, stderr, err = run([]string{"--unsafe-password", "password", "-o", outDir}, "d", input+".eddy")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "Done in")
+	actual, err := os.ReadFile(filepath.Join(outDir, "secret.txt"))
+	require.NoError(t, err)
+	require.Equal(t, plaintext, actual)
+
+	stdout, stderr, err = run([]string{"--unsafe-password", "password", "-w", "--max-memory", "32MiB", "-o", outDir}, "d", input+".eddy")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "Done in")
+
+	// Invalid --max-memory values must fail before prompting for a password.
+	for _, tc := range []struct {
+		flag string
+		want string
+	}{
+		{"8M", "at least 16MiB"},
+		{"0", "invalid --max-memory value"},
+		{"-16M", "invalid --max-memory value"},
+		{"bogus", "invalid --max-memory value"},
+	} {
+		t.Run("invalid_"+tc.flag, func(t *testing.T) {
+			stdout, stderr, err := run([]string{"-m", tc.flag}, "e", input)
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, 1, exitErr.ExitCode())
+			require.Empty(t, stdout)
+			require.Contains(t, stderr, tc.want)
+		})
+	}
+}

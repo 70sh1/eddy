@@ -9,12 +9,11 @@ import (
 	"io"
 	"math/big"
 	"os"
-	"runtime/debug"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/chacha20"
-	"golang.org/x/crypto/scrypt"
 )
 
 type Mode int
@@ -26,11 +25,15 @@ const (
 
 const (
 	headerLen = 92
-	bufSize   = 2048 * 2048
+	bufSize   = 1 << 20
 )
 
 //go:embed wordlist.txt
 var wordlist string
+
+var wordlistWords = sync.OnceValue(func() []string {
+	return strings.Split(wordlist, "\n")
+})
 
 type processor struct {
 	c          *chacha20.Cipher
@@ -47,45 +50,61 @@ func newProcessor(source *os.File, password string, mode Mode) (*processor, erro
 		headerSource = rand.Reader
 	}
 
-	nonce := make([]byte, chacha20.NonceSize)
-	_, err := io.ReadFull(headerSource, nonce)
+	var hdr [chacha20.NonceSize + 16]byte
+	n, err := io.ReadFull(headerSource, hdr[:])
 	if err != nil {
-		return nil, fmt.Errorf("error generating/reading nonce: %w", err)
-	}
-
-	salt := make([]byte, 16)
-	_, err = io.ReadFull(headerSource, salt)
-	if err != nil {
+		if n < chacha20.NonceSize {
+			return nil, fmt.Errorf("error generating/reading nonce: %w", err)
+		}
 		return nil, fmt.Errorf("error generating/reading salt: %w", err)
 	}
 
-	key, err := deriveKey(password, salt)
+	nonce := append([]byte(nil), hdr[:chacha20.NonceSize]...)
+	salt := append([]byte(nil), hdr[chacha20.NonceSize:]...)
+	proc, key, err := newProcessorWithKey(source, password, nonce, salt, deriveKey)
+	if len(key) > 0 {
+		clear(key)
+	}
+	return proc, err
+}
+
+func newProcessorWithKey(source *os.File, password string, nonce, salt []byte, derive func(string, []byte) ([]byte, error)) (*processor, []byte, error) {
+	key, err := derive(password, salt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	c, err := chacha20.NewUnauthenticatedCipher(key, nonce)
 	if err != nil {
-		return nil, fmt.Errorf("error initializing cipher: %w", err)
+		clear(key)
+		return nil, nil, fmt.Errorf("error initializing cipher: %w", err)
 	}
 
-	blakeKey := make([]byte, 64)
-	c.XORKeyStream(blakeKey, blakeKey)
-	blake, err := blake2b.New512(blakeKey)
+	var blakeKey [64]byte
+	c.XORKeyStream(blakeKey[:], blakeKey[:])
+	blake, err := blake2b.New512(blakeKey[:])
+	clear(blakeKey[:])
 	if err != nil {
-		return nil, err
+		clear(key)
+		return nil, nil, err
 	}
 
-	return &processor{c, blake, source, nonce, salt}, nil
+	return &processor{c, blake, source, nonce, salt}, key, nil
 }
 
-// Derives a key using scrypt KDF.
+// Derives a key using scrypt KDF with an off-heap scratch arena released immediately.
 func deriveKey(password string, salt []byte) ([]byte, error) {
-	defer debug.FreeOSMemory() // Free memory held after scrypt call
+	return deriveKeyWithPlan(password, salt, 0)
+}
+
+func deriveKeyWithPlan(password string, salt []byte, forcedStride int) ([]byte, error) {
 	if len(salt) != 16 {
 		return nil, errors.New("wrong scrypt salt length")
 	}
-	return scrypt.Key([]byte(password), salt, 65536, 8, 1, 32) // 65536 == 2^16
+	_, stride := resolveKDFPlan(1, 0, forcedStride)
+	arena := allocOffHeap(scryptFullBytes / stride)
+	defer arena.release()
+	return scryptKeyWithScratch(password, salt, arena.words, stride)
 }
 
 // Generates a secure passphrase of a given length.
@@ -95,7 +114,7 @@ func GeneratePassphrase(length int) (string, error) {
 	if length < 6 {
 		return "", errors.New("length less than 6 is not secure")
 	}
-	words := strings.Split(wordlist, "\n")
+	words := wordlistWords()
 
 	passhprase := make([]string, 0, length)
 	for range length {

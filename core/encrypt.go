@@ -1,11 +1,13 @@
 package core
 
 import (
+	"bytes"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/70sh1/eddy/pathutils"
 )
@@ -45,11 +47,78 @@ func EncryptFile(source *os.File, pathOut, password string, overwrite bool, prog
 
 // EncryptFile stages and publishes encrypted output using the batch CPU budget.
 func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, overwrite bool, progress io.Writer) error {
-	processor, err := newProcessor(source, password, Encryption)
+	derived := false
+	defer func() {
+		if !derived {
+			p.skipKDF()
+		}
+	}()
+
+	var isRegular bool
+	var remaining int64
+	if sourceInfo, err := source.Stat(); err == nil && sourceInfo.Mode().IsRegular() {
+		if offset, err := source.Seek(0, io.SeekCurrent); err == nil {
+			isRegular = true
+			remaining = max(0, sourceInfo.Size()-offset)
+			if remaining > 0 {
+				adviseSequentialRead(source, remaining)
+			}
+		}
+	}
+
+	var hdrRand [28]byte
+	if _, err := io.ReadFull(rand.Reader, hdrRand[:]); err != nil {
+		return fmt.Errorf("error generating/reading nonce: %w", err)
+	}
+	nonce := append([]byte(nil), hdrRand[:12]...)
+	salt := append([]byte(nil), hdrRand[12:]...)
+
+	derived = true
+	proc, key, err := newProcessorWithKey(source, password, nonce, salt, p.deriveKey)
 	if err != nil {
 		return err
 	}
-	enc := (*encryptor)(processor)
+	defer clear(key)
+	enc := (*encryptor)(proc)
+
+	var prefix []byte
+	if isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
+		bp := getBuf(headerLen + smallFileMax + 1)
+		defer putBuf(bp)
+		buf := *bp
+		n, readErr := readFullChunk(source, buf[headerLen:])
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if readErr == io.EOF && n <= smallFileMax {
+			copy(buf[:12], enc.nonce)
+			copy(buf[12:28], enc.scryptSalt)
+			ct := buf[headerLen : headerLen+n]
+			enc.c.XORKeyStream(ct, ct)
+			if err := enc.updateMac(ct); err != nil {
+				return err
+			}
+			enc.blake.Sum(buf[28:28])
+
+			tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
+			if err != nil {
+				return err
+			}
+			defer pathutils.CloseAndRemove(tmpFile)
+
+			if err := writeComplete(tmpFile, buf[:headerLen+n]); err != nil {
+				return err
+			}
+			if progress != nil && progress != io.Discard && n > 0 {
+				if err := writeComplete(progress, ct); err != nil {
+					return err
+				}
+			}
+			return pathutils.CommitOutput(tmpFile, pathOut, overwrite)
+		}
+		// File grew beyond smallFileMax while reading; spill seamlessly to streaming.
+		prefix = bytes.Clone(buf[headerLen : headerLen+n])
+	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
 	if err != nil {
@@ -57,28 +126,71 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 	defer pathutils.CloseAndRemove(tmpFile)
 
-	tagPlaceholder := make([]byte, enc.blake.Size())
+	if isRegular && remaining >= 4<<20 {
+		preallocateFile(tmpFile, remaining+headerLen)
+	}
 
-	header := slices.Concat(enc.nonce, enc.scryptSalt, tagPlaceholder)
-	if _, err := tmpFile.Write(header); err != nil {
+	var header [headerLen]byte
+	copy(header[:12], enc.nonce)
+	copy(header[12:28], enc.scryptSalt)
+	if err := writeComplete(tmpFile, header[:]); err != nil {
 		return err
 	}
 
-	multi := io.MultiWriter(tmpFile, progress)
-	if p.usePipeline(source) {
-		err = copyPipeline(multi, source, enc.c, enc.blake, false)
+	var dst io.Writer = tmpFile
+	if progress != nil && progress != io.Discard {
+		dst = io.MultiWriter(tmpFile, progress)
+	}
+
+	usePipe, chunkSize, stripes := p.pipelinePlan(isRegular, remaining, true)
+	if usePipe && prefix == nil {
+		var pool *cryptPool
+		if p.batch != nil && stripes >= 2 {
+			pool = p.batch.getCryptPool()
+		}
+		err = copyParallelPipeline(parallelPipeConfig{
+			dst:          dst,
+			src:          source,
+			srcFile:      source,
+			srcOffset:    0,
+			fileSize:     remaining,
+			key:          key,
+			nonce:        enc.nonce,
+			startCounter: 1,
+			mac:          enc.blake,
+			decrypt:      false,
+			chunkSize:    chunkSize,
+			stripes:      stripes,
+			pool:         pool,
+		})
 	} else {
-		_, err = io.CopyBuffer(multi, enc, make([]byte, bufSize))
+		var r io.Reader = source
+		if prefix != nil {
+			r = io.MultiReader(bytes.NewReader(prefix), source)
+		}
+		err = copySerialWithPromotion(serialPromoteConfig{
+			processor:  p,
+			dst:        dst,
+			src:        r,
+			srcFile:    source,
+			srcOffset:  0,
+			isRegular:  isRegular,
+			remaining:  remaining,
+			stream:     enc.c,
+			key:        key,
+			nonce:      enc.nonce,
+			mac:        enc.blake,
+			decrypt:    false,
+			canPromote: p.batch != nil && isRegular && prefix == nil,
+		})
 	}
 	if err != nil {
 		return err
 	}
 
-	tag := enc.blake.Sum(nil)
-	if _, err := tmpFile.Seek(int64(headerLen-len(tag)), 0); err != nil {
-		return err
-	}
-	if _, err := tmpFile.Write(tag); err != nil {
+	var tagBuf [64]byte
+	tag := enc.blake.Sum(tagBuf[:0])
+	if _, err := tmpFile.WriteAt(tag, int64(headerLen-len(tag))); err != nil {
 		return err
 	}
 

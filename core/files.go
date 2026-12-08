@@ -4,7 +4,110 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 )
+
+// LargeFileThreshold is the payload size threshold above which files are
+// considered large for batch scheduling and parallel pipeline execution.
+const LargeFileThreshold = pipelineMinSize
+
+// A conservative cutoff keeps pipeline setup out of KDF-dominated small files.
+const pipelineMinSize = 8 << 20
+
+// Batch coordinates shared KDF memory bounds, ChaCha20 stripe workers, and
+// active large-file counts across a multi-file operation.
+type Batch struct {
+	kdf            *kdfPool
+	cryptOnce      sync.Once
+	crypt          *cryptPool
+	remainingLarge atomic.Int64
+	maxMemory      int64
+	kdfStride      int
+}
+
+// BatchOption configures a Batch.
+type BatchOption func(*Batch)
+
+// WithMaxMemory caps total scrypt scratch memory used by the batch in bytes.
+func WithMaxMemory(bytes int64) BatchOption {
+	return func(b *Batch) {
+		b.maxMemory = bytes
+	}
+}
+
+// WithKDFStride forces the sparse-checkpoint stride (1, 2, or 4) for scrypt.
+func WithKDFStride(stride int) BatchOption {
+	return func(b *Batch) {
+		b.kdfStride = stride
+	}
+}
+
+// NewBatch creates a batch coordinator for totalFiles files containing
+// largeFiles files at or above LargeFileThreshold.
+func NewBatch(totalFiles, largeFiles int, opts ...BatchOption) *Batch {
+	b := &Batch{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
+	}
+	slots, stride := resolveKDFPlan(totalFiles, b.maxMemory, b.kdfStride)
+	b.kdf = newKDFPool(slots, stride, int64(totalFiles))
+	b.remainingLarge.Store(int64(max(0, largeFiles)))
+	return b
+}
+
+func (b *Batch) getCryptPool() *cryptPool {
+	if b == nil {
+		return nil
+	}
+	b.cryptOnce.Do(func() {
+		b.crypt = newCryptPool(runtime.GOMAXPROCS(0))
+	})
+	return b.crypt
+}
+
+// Processor returns a FileProcessor configured to share this batch's resources.
+func (b *Batch) Processor() FileProcessor {
+	if b == nil {
+		return FileProcessor{}
+	}
+	return FileProcessor{
+		batch:     b,
+		kdfStride: b.kdfStride,
+	}
+}
+
+// SkipFile accounts for a file that failed before entering key derivation.
+func (b *Batch) SkipFile(isLarge bool) {
+	if b == nil {
+		return
+	}
+	b.kdf.skipOne()
+	if isLarge {
+		b.remainingLarge.Add(-1)
+	}
+}
+
+// FileDone decrements active large-file tracking when processing completes.
+func (b *Batch) FileDone(isLarge bool) {
+	if b == nil {
+		return
+	}
+	if isLarge {
+		b.remainingLarge.Add(-1)
+	}
+}
+
+// Close releases all batch KDF arenas and stops shared crypto worker pools.
+func (b *Batch) Close() {
+	if b == nil {
+		return
+	}
+	b.kdf.Close()
+	b.crypt.Close()
+}
 
 // FileProcessor processes files with a CPU budget shared by a batch. It is safe
 // to use concurrently, provided each operation has its own source and output.
@@ -13,20 +116,19 @@ import (
 type FileProcessor struct {
 	concurrentFiles int
 	minSize         int64
+	batch           *Batch
+	kdfStride       int
+	onPromote       func()
 }
 
 // NewFileProcessor plans for at most concurrentFiles simultaneous operations.
-// Large authenticated files use a two-stage pipeline only when there are at
-// least two CPUs per operation. Other files retain serial processing.
+// Large files use a multi-stage parallel pipeline when spare CPU budget is available.
 func NewFileProcessor(concurrentFiles int) FileProcessor {
 	return FileProcessor{concurrentFiles: max(1, concurrentFiles)}
 }
 
-// A conservative cutoff keeps setup out of operations dominated by the KDF.
-const pipelineMinSize = 32 << 20
-
 func (p FileProcessor) usePipeline(source *os.File) bool {
-	if max(1, p.concurrentFiles) > runtime.GOMAXPROCS(0)/2 {
+	if p.activeConcurrency() > runtime.GOMAXPROCS(0)/2 {
 		return false
 	}
 	info, err := source.Stat()
@@ -34,9 +136,65 @@ func (p FileProcessor) usePipeline(source *os.File) bool {
 		return false
 	}
 	offset, err := source.Seek(0, io.SeekCurrent)
-	minSize := p.minSize
-	if minSize <= 0 {
-		minSize = pipelineMinSize
+	if err != nil {
+		return false
 	}
-	return err == nil && info.Size()-offset >= minSize
+	return info.Size()-offset >= p.effectiveMinSize()
+}
+
+func (p FileProcessor) effectiveMinSize() int64 {
+	if p.minSize > 0 {
+		return p.minSize
+	}
+	return pipelineMinSize
+}
+
+func (p FileProcessor) activeConcurrency() int {
+	if p.batch != nil {
+		return max(1, int(p.batch.remainingLarge.Load()))
+	}
+	return max(1, p.concurrentFiles)
+}
+
+func chachaHasFastSIMD() bool {
+	switch runtime.GOARCH {
+	case "arm64", "ppc64", "ppc64le", "s390x":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p FileProcessor) pipelinePlan(isRegular bool, remaining int64, authenticated bool) (usePipe bool, chunkSize int, stripes int) {
+	procs := max(1, runtime.GOMAXPROCS(0))
+	active := p.activeConcurrency()
+	if !isRegular || active > procs/2 || remaining < p.effectiveMinSize() {
+		return false, 0, 1
+	}
+	chunkSize = pipelineChunk
+	if p.minSize <= 0 && remaining < 16<<20 {
+		chunkSize = mediumChunk
+	}
+	if authenticated && chachaHasFastSIMD() {
+		return true, chunkSize, 1
+	}
+	capStripes := 4
+	if !chachaHasFastSIMD() {
+		capStripes = 8
+	}
+	stripes = min(capStripes, max(1, procs/active))
+	return true, chunkSize, stripes
+}
+
+func (p FileProcessor) deriveKey(password string, salt []byte) ([]byte, error) {
+	if p.batch != nil && p.batch.kdf != nil {
+		return p.batch.kdf.derive(password, salt)
+	}
+	return deriveKeyWithPlan(password, salt, p.kdfStride)
+}
+
+func (p FileProcessor) skipKDF() {
+	if p.batch != nil && p.batch.kdf != nil {
+		p.batch.kdf.skipOne()
+	}
 }

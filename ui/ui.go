@@ -3,17 +3,23 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/70sh1/eddy/core"
+	"github.com/70sh1/eddy/format"
 	"github.com/70sh1/eddy/pathutils"
 	"github.com/cheggaaa/pb/v3"
 	"github.com/fatih/color"
 	"golang.org/x/term"
 )
+
+const maxIndividualBars = 32
 
 type BarPool struct {
 	pool    *pb.Pool
@@ -68,6 +74,123 @@ func BarFail(bar *pb.ProgressBar, err error, noEmojiAndColor bool) {
 	}
 	bar.Set("status", Emoji("❌", noEmojiAndColor))
 	bar.Set("error", errText)
+}
+
+type barWriter struct {
+	bar *pb.ProgressBar
+}
+
+func (w barWriter) Write(p []byte) (int, error) {
+	w.bar.Add(len(p))
+	return len(p), nil
+}
+
+// BatchProgress renders per-file progress bars for small interactive batches,
+// a single summary bar for large interactive batches, and avoids allocations
+// when stderr is not a terminal.
+type BatchProgress struct {
+	pool     *BarPool
+	bars     []*pb.ProgressBar
+	summary  *pb.ProgressBar
+	failed   atomic.Int64
+	noEmoji  bool
+	terminal bool
+	stopOnce sync.Once
+}
+
+func NewBatchProgress(paths []string, noEmojiAndColor bool) *BatchProgress {
+	if len(paths) == 0 || !term.IsTerminal(int(os.Stderr.Fd())) {
+		return &BatchProgress{noEmoji: noEmojiAndColor}
+	}
+	if len(paths) <= maxIndividualBars {
+		pool, bars := NewBarPool(paths, noEmojiAndColor)
+		return &BatchProgress{
+			pool:     pool,
+			bars:     bars,
+			noEmoji:  noEmojiAndColor,
+			terminal: true,
+		}
+	}
+	barTmpl := `{{ string . "status" }} {{ bar . "[" "-" ">" " " "]" }} {{ counters . }} {{ string . "failed" }}`
+	summary := pb.New64(int64(len(paths))).SetTemplateString(barTmpl).SetWidth(90)
+	summary.Set("status", Emoji("⚡ ", noEmojiAndColor))
+	summary.SetWriter(os.Stderr)
+	return &BatchProgress{
+		summary:  summary,
+		noEmoji:  noEmojiAndColor,
+		terminal: true,
+	}
+}
+
+func (p *BatchProgress) Start() error {
+	if !p.terminal {
+		return nil
+	}
+	if p.pool != nil {
+		return p.pool.Start()
+	}
+	if p.summary != nil {
+		p.summary.Start()
+	}
+	return nil
+}
+
+func (p *BatchProgress) Stop() {
+	if !p.terminal {
+		return
+	}
+	p.stopOnce.Do(func() {
+		if p.pool != nil {
+			_ = p.pool.Stop()
+		}
+		if p.summary != nil {
+			p.summary.Finish()
+		}
+	})
+}
+
+func (p *BatchProgress) SetSize(i int, size int64) {
+	if p.bars == nil {
+		return
+	}
+	p.bars[i].SetTotal(size)
+	p.bars[i].Set("filesize", format.FormatSize(size))
+}
+
+func (p *BatchProgress) Writer(i int) io.Writer {
+	if p.bars == nil {
+		return io.Discard
+	}
+	return barWriter{bar: p.bars[i]}
+}
+
+func (p *BatchProgress) Done(i int, statusEmoji string) {
+	if p.bars != nil {
+		p.bars[i].SetCurrent(p.bars[i].Total())
+		p.bars[i].Set("status", Emoji(statusEmoji, p.noEmoji))
+		p.bars[i].Finish()
+		return
+	}
+	if p.summary != nil {
+		p.summary.Increment()
+	}
+}
+
+func (p *BatchProgress) Fail(i int, err error) {
+	if p.bars != nil {
+		BarFail(p.bars[i], err, p.noEmoji)
+		p.bars[i].Finish()
+		return
+	}
+	if p.summary != nil {
+		n := p.failed.Add(1)
+		msg := fmt.Sprintf("(%d failed)", n)
+		if !p.noEmoji {
+			msg = color.RedString(msg)
+		}
+		p.summary.Set("failed", msg)
+		p.summary.Increment()
+	}
 }
 
 func AskPassword(mode core.Mode, noEmojiAndColor bool) (string, error) {

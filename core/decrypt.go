@@ -1,15 +1,17 @@
 package core
 
 import (
-	"crypto/cipher"
+	"bytes"
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/70sh1/eddy/pathutils"
+	"golang.org/x/crypto/chacha20"
 )
 
 // DecryptFile publishes staged plaintext only after authentication, unless force
@@ -19,8 +21,15 @@ func DecryptFile(source *os.File, pathOut, password string, force, overwrite boo
 }
 
 // DecryptFile authenticates and publishes plaintext using the batch CPU budget.
-// Forced decryption remains serial because it has no MAC stage to overlap.
+// Forced decryption parallelizes ChaCha20 and I/O without MAC verification.
 func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, force, overwrite bool, progress io.Writer) error {
+	derived := false
+	defer func() {
+		if !derived {
+			p.skipKDF()
+		}
+	}()
+
 	sourceInfo, err := source.Stat()
 	if err != nil {
 		return fmt.Errorf("error checking input file: %w", err)
@@ -33,21 +42,91 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 		return errors.New("input and output refer to the same file; choose a different output directory")
 	}
 
-	processor, err := newProcessor(source, password, Decryption)
+	// Read the entire 92-byte header in one syscall and reject truncated files before KDF.
+	var hdr [headerLen]byte
+	n, err := io.ReadFull(source, hdr[:])
+	if err != nil {
+		if n < chacha20.NonceSize {
+			return fmt.Errorf("error generating/reading nonce: %w", err)
+		}
+		if n < chacha20.NonceSize+16 {
+			return fmt.Errorf("error generating/reading salt: %w", err)
+		}
+		if !force {
+			return fmt.Errorf("error verifying file: failed to read MAC tag: %w", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			return err
+		}
+		if _, seekErr := source.Seek(headerLen, io.SeekStart); seekErr != nil {
+			return seekErr
+		}
+	}
+
+	var isRegular bool
+	var remaining int64
+	if sourceInfo.Mode().IsRegular() {
+		if offset, seekErr := source.Seek(0, io.SeekCurrent); seekErr == nil {
+			isRegular = true
+			remaining = max(0, sourceInfo.Size()-offset)
+			if remaining > 0 {
+				adviseSequentialRead(source, sourceInfo.Size())
+			}
+		}
+	}
+
+	nonce := append([]byte(nil), hdr[:12]...)
+	salt := append([]byte(nil), hdr[12:28]...)
+	expectedTag := hdr[28:92]
+
+	derived = true
+	proc, key, err := newProcessorWithKey(source, password, nonce, salt, p.deriveKey)
 	if err != nil {
 		return err
 	}
+	defer clear(key)
 
-	var expectedTag []byte
-	if force {
-		if _, err := source.Seek(headerLen, io.SeekStart); err != nil {
-			return err
+	var prefix []byte
+	if !force && isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
+		bp := getBuf(smallFileMax + 1)
+		defer putBuf(bp)
+		buf := *bp
+		n, readErr := readFullChunk(source, buf)
+		if readErr != nil && readErr != io.EOF {
+			return readErr
 		}
-	} else {
-		expectedTag = make([]byte, processor.blake.Size())
-		if _, err := io.ReadFull(source, expectedTag); err != nil {
-			return fmt.Errorf("error verifying file: failed to read MAC tag: %w", err)
+		if readErr == io.EOF && n <= smallFileMax {
+			if err := writeComplete(proc.blake, buf[:n]); err != nil {
+				return err
+			}
+			var actualTag [64]byte
+			if subtle.ConstantTimeCompare(expectedTag, proc.blake.Sum(actualTag[:0])) != 1 {
+				return errors.New("incorrect password or corrupt/forged data")
+			}
+			proc.c.XORKeyStream(buf[:n], buf[:n])
+
+			tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
+			if err != nil {
+				return err
+			}
+			defer pathutils.CloseAndRemove(tmpFile)
+
+			if n > 0 {
+				if err := writeComplete(tmpFile, buf[:n]); err != nil {
+					clear(buf[:n])
+					return err
+				}
+				if progress != nil && progress != io.Discard {
+					err = writeComplete(progress, buf[:n])
+				}
+			}
+			clear(buf[:n])
+			if err != nil {
+				return err
+			}
+			return pathutils.CommitOutput(tmpFile, pathOut, overwrite)
 		}
+		prefix = bytes.Clone(buf[:n])
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
@@ -56,25 +135,72 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 	}
 	defer pathutils.CloseAndRemove(tmpFile)
 
+	if isRegular && remaining >= 4<<20 {
+		preallocateFile(tmpFile, remaining)
+	}
+
 	// Decrypt into the temporary file without publishing unauthenticated data.
-	multi := io.MultiWriter(tmpFile, progress)
-	if !force && p.usePipeline(source) {
-		// Hash the consumed ciphertext in the producer, before in-place decryption.
-		err = copyPipeline(multi, source, processor.c, processor.blake, true)
+	var dst io.Writer = tmpFile
+	if progress != nil && progress != io.Discard {
+		dst = io.MultiWriter(tmpFile, progress)
+	}
+
+	usePipe, chunkSize, stripes := p.pipelinePlan(isRegular, remaining, !force)
+	if usePipe && prefix == nil {
+		var mac hash.Hash
+		if !force {
+			mac = proc.blake
+		}
+		var pool *cryptPool
+		if p.batch != nil && stripes >= 2 {
+			pool = p.batch.getCryptPool()
+		}
+		err = copyParallelPipeline(parallelPipeConfig{
+			dst:          dst,
+			src:          source,
+			srcFile:      source,
+			srcOffset:    headerLen,
+			fileSize:     remaining,
+			key:          key,
+			nonce:        nonce,
+			startCounter: 1,
+			mac:          mac,
+			decrypt:      true,
+			chunkSize:    chunkSize,
+			stripes:      stripes,
+			pool:         pool,
+		})
 	} else {
 		var ciphertext io.Reader = source
-		if !force {
-			// Hash the exact ciphertext bytes that StreamReader decrypts in place.
-			ciphertext = io.TeeReader(source, processor.blake)
+		if prefix != nil {
+			ciphertext = io.MultiReader(bytes.NewReader(prefix), source)
 		}
-		reader := &cipher.StreamReader{S: processor.c, R: ciphertext}
-		_, err = io.CopyBuffer(multi, reader, make([]byte, bufSize))
+		var mac hash.Hash
+		if !force {
+			mac = proc.blake
+		}
+		err = copySerialWithPromotion(serialPromoteConfig{
+			processor:  p,
+			dst:        dst,
+			src:        ciphertext,
+			srcFile:    source,
+			srcOffset:  headerLen,
+			isRegular:  isRegular,
+			remaining:  remaining,
+			stream:     proc.c,
+			key:        key,
+			nonce:      nonce,
+			mac:        mac,
+			decrypt:    true,
+			canPromote: p.batch != nil && isRegular && prefix == nil,
+		})
 	}
 	if err != nil {
 		return err
 	}
 
-	if !force && subtle.ConstantTimeCompare(expectedTag, processor.blake.Sum(nil)) != 1 {
+	var actualTag [64]byte
+	if !force && subtle.ConstantTimeCompare(expectedTag, proc.blake.Sum(actualTag[:0])) != 1 {
 		return errors.New("incorrect password or corrupt/forged data")
 	}
 	return pathutils.CommitOutput(tmpFile, pathOut, overwrite)

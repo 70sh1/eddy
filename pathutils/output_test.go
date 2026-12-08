@@ -270,3 +270,28 @@ func TestConcurrentCommitsDoNotOverwrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 }
+
+func TestCheckDistinctOutputsZeroDiskASCIIFastPath(t *testing.T) {
+	dir := t.TempDir()
+	// Verify distinct ASCII outputs succeed without creating any temp probe entries in dir.
+	roDir := filepath.Join(dir, "readonly")
+	require.NoError(t, os.Mkdir(roDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+	if os.Geteuid() != 0 {
+		// Sanity check that creating files inside roDir actually fails on this platform/user.
+		if _, probeErr := os.MkdirTemp(roDir, ".probe-*"); probeErr == nil {
+			t.Skip("filesystem/user permits creating directories in 0500 dir")
+		}
+	}
+
+	paths := []string{
+		filepath.Join(roDir, "alpha.eddy"),
+		filepath.Join(roDir, "beta.eddy"),
+		filepath.Join(roDir, "gamma_123.eddy"),
+	}
+	require.NoError(t, CheckDistinctOutputs(paths))
+
+	// Exact duplicate must still be caught without touching disk.
+	require.ErrorContains(t, CheckDistinctOutputs([]string{paths[0], paths[1], paths[0]}), "duplicate output destinations")
+}
