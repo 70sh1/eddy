@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/70sh1/eddy/core"
@@ -190,6 +191,8 @@ func runFileWorkers(count int, process func(int)) {
 
 func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAndColor bool) error {
 	fileErrors := make([]error, len(paths))
+	var remaining atomic.Int64
+	remaining.Store(int64(len(paths)))
 
 	barPool, pbars := ui.NewBarPool(paths, noEmojiAndColor)
 	if err := barPool.Start(); err != nil {
@@ -197,6 +200,7 @@ func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAn
 	}
 
 	runFileWorkers(len(paths), func(i int) {
+		defer remaining.Add(-1)
 		bar := pbars[i]
 		pathIn := paths[i]
 		defer bar.Finish()
@@ -218,7 +222,8 @@ func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAn
 		bar.Set("filesize", format.FormatSize(size))
 		barWriter := bar.NewProxyWriter(io.Discard)
 
-		if err := core.EncryptFile(source, pathOut, password, overwrite, barWriter); err != nil {
+		processor := core.NewFileProcessor(min(int(remaining.Load()), runtime.GOMAXPROCS(0)))
+		if err := processor.EncryptFile(source, pathOut, password, overwrite, barWriter); err != nil {
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
 			ui.BarFail(bar, err, noEmojiAndColor)
 			return
@@ -269,6 +274,8 @@ func decrypt(cCtx *cli.Context) error {
 
 func decryptFiles(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool) error {
 	fileErrors := make([]error, len(paths))
+	var remaining atomic.Int64
+	remaining.Store(int64(len(paths)))
 
 	barPool, pbars := ui.NewBarPool(paths, noEmojiAndColor)
 	if err := barPool.Start(); err != nil {
@@ -276,6 +283,7 @@ func decryptFiles(paths, outputs []string, password string, overwrite, force, no
 	}
 
 	runFileWorkers(len(paths), func(i int) {
+		defer remaining.Add(-1)
 		bar := pbars[i]
 		pathIn := paths[i]
 		defer bar.Finish()
@@ -297,7 +305,8 @@ func decryptFiles(paths, outputs []string, password string, overwrite, force, no
 		bar.Set("filesize", format.FormatSize(size))
 		barWriter := bar.NewProxyWriter(io.Discard)
 
-		err = core.DecryptFile(source, pathOut, password, force, overwrite, barWriter)
+		processor := core.NewFileProcessor(min(int(remaining.Load()), runtime.GOMAXPROCS(0)))
+		err = processor.DecryptFile(source, pathOut, password, force, overwrite, barWriter)
 		if err != nil {
 			fileErrors[i] = fmt.Errorf("%s: %w", pathIn, err)
 			ui.BarFail(bar, err, noEmojiAndColor)

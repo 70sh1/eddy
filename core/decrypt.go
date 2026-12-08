@@ -15,6 +15,12 @@ import (
 // DecryptFile publishes staged plaintext only after authentication, unless force
 // is true. Unless overwrite is true, an existing destination is never replaced.
 func DecryptFile(source *os.File, pathOut, password string, force, overwrite bool, progress io.Writer) error {
+	return FileProcessor{}.DecryptFile(source, pathOut, password, force, overwrite, progress)
+}
+
+// DecryptFile authenticates and publishes plaintext using the batch CPU budget.
+// Forced decryption remains serial because it has no MAC stage to overlap.
+func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, force, overwrite bool, progress io.Writer) error {
 	sourceInfo, err := source.Stat()
 	if err != nil {
 		return fmt.Errorf("error checking input file: %w", err)
@@ -33,7 +39,6 @@ func DecryptFile(source *os.File, pathOut, password string, force, overwrite boo
 	}
 
 	var expectedTag []byte
-	var ciphertext io.Reader = source
 	if force {
 		if _, err := source.Seek(headerLen, io.SeekStart); err != nil {
 			return err
@@ -43,8 +48,6 @@ func DecryptFile(source *os.File, pathOut, password string, force, overwrite boo
 		if _, err := io.ReadFull(source, expectedTag); err != nil {
 			return fmt.Errorf("error verifying file: failed to read MAC tag: %w", err)
 		}
-		// Hash the exact ciphertext bytes that StreamReader decrypts in place.
-		ciphertext = io.TeeReader(source, processor.blake)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
@@ -55,8 +58,19 @@ func DecryptFile(source *os.File, pathOut, password string, force, overwrite boo
 
 	// Decrypt into the temporary file without publishing unauthenticated data.
 	multi := io.MultiWriter(tmpFile, progress)
-	reader := &cipher.StreamReader{S: processor.c, R: ciphertext}
-	if _, err := io.CopyBuffer(multi, reader, make([]byte, bufSize)); err != nil {
+	if !force && p.usePipeline(source) {
+		// Hash the consumed ciphertext in the producer, before in-place decryption.
+		err = copyPipeline(multi, source, processor.c, processor.blake, true)
+	} else {
+		var ciphertext io.Reader = source
+		if !force {
+			// Hash the exact ciphertext bytes that StreamReader decrypts in place.
+			ciphertext = io.TeeReader(source, processor.blake)
+		}
+		reader := &cipher.StreamReader{S: processor.c, R: ciphertext}
+		_, err = io.CopyBuffer(multi, reader, make([]byte, bufSize))
+	}
+	if err != nil {
 		return err
 	}
 

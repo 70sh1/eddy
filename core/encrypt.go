@@ -40,6 +40,11 @@ func (e *encryptor) updateMac(data []byte) error {
 // EncryptFile stages encrypted output privately and publishes it when complete.
 // Unless overwrite is true, an existing destination is never replaced.
 func EncryptFile(source *os.File, pathOut, password string, overwrite bool, progress io.Writer) error {
+	return FileProcessor{}.EncryptFile(source, pathOut, password, overwrite, progress)
+}
+
+// EncryptFile stages and publishes encrypted output using the batch CPU budget.
+func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, overwrite bool, progress io.Writer) error {
 	processor, err := newProcessor(source, password, Encryption)
 	if err != nil {
 		return err
@@ -60,7 +65,12 @@ func EncryptFile(source *os.File, pathOut, password string, overwrite bool, prog
 	}
 
 	multi := io.MultiWriter(tmpFile, progress)
-	if _, err := io.CopyBuffer(multi, enc, make([]byte, bufSize)); err != nil {
+	if p.usePipeline(source) {
+		err = copyPipeline(multi, source, enc.c, enc.blake, false)
+	} else {
+		_, err = io.CopyBuffer(multi, enc, make([]byte, bufSize))
+	}
+	if err != nil {
 		return err
 	}
 
