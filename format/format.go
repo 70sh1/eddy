@@ -77,17 +77,20 @@ func ParseSize(s string) (int64, error) {
 	}
 
 	if !hasDot {
-		v, err := strconv.ParseUint(numStr, 10, 64)
+		v, err := strconv.ParseInt(numStr, 10, 64)
 		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return 0, fmt.Errorf("size %q overflows maximum limit", s)
+			}
 			return 0, fmt.Errorf("invalid size %q: %w", s, err)
 		}
-		if v == 0 {
+		if v <= 0 {
 			return 0, errors.New("size must be greater than zero")
 		}
-		if v > uint64(math.MaxInt64)/uint64(mult) {
+		if v > math.MaxInt64/mult {
 			return 0, fmt.Errorf("size %q overflows maximum limit", s)
 		}
-		return int64(v) * mult, nil
+		return v * mult, nil
 	}
 
 	f, err := strconv.ParseFloat(numStr, 64)

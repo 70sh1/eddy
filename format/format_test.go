@@ -45,6 +45,8 @@ func TestParseSize(t *testing.T) {
 		{"0.5M", 512 << 10},
 		{"2tb", 2 * tib},
 		{"1TiB", tib},
+		{"9223372036854775807", 9223372036854775807},
+		{"8388607T", 8388607 * tib},
 	}
 	for _, tc := range valid {
 		t.Run(tc.in, func(t *testing.T) {
@@ -68,6 +70,7 @@ func TestParseSize(t *testing.T) {
 		"128MiB extra",
 		"128X",
 		"1.2.3M",
+		"8388608T",
 		"99999999T",
 		"9223372036854775808",
 		"9999999999999999999999",
