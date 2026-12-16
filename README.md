@@ -1,4 +1,4 @@
-<h1 align="center">eddy :tornado:</h1>
+<h1 align="center"><tt>eddy</tt> :tornado:</h1>
 
 
 <p align="center">
