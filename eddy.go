@@ -28,11 +28,13 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
+var version = "1.6.1"
+
 func main() {
 	app := &cli.App{
 		Name:    "eddy",
 		Usage:   "simple and fast file encryption",
-		Version: "1.6.1",
+		Version: version,
 		Authors: []*cli.Author{
 			{Name: "70sh1", Email: "70sh1@proton.me"},
 		},
@@ -140,17 +142,29 @@ func printFatalError(err error) {
 	os.Exit(1)
 }
 
-func checkAnyOutputAvailable(paths, outputs []string, overwrite bool) error {
-	if overwrite || len(outputs) == 0 {
+func preflightBatch(paths, outputs []string, overwrite bool) error {
+	if len(paths) == 0 {
 		return nil
 	}
-	errs := make([]error, 0, len(outputs))
-	for i, out := range outputs {
-		err := pathutils.CheckOutputAvailable(out, false)
-		if err == nil {
-			return nil
+	errs := make([]error, 0, len(paths))
+	for i, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				err = errors.New("file not found")
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", p, err))
+			continue
 		}
-		errs = append(errs, fmt.Errorf("%s: %w", paths[i], err))
+		if info.IsDir() {
+			errs = append(errs, fmt.Errorf("%s: processing directories is not supported", p))
+			continue
+		}
+		if err := pathutils.CheckOutputAvailable(outputs[i], overwrite); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", p, err))
+			continue
+		}
+		return nil
 	}
 	return errors.Join(errs...)
 }
@@ -226,38 +240,56 @@ func parseMaxMemory(raw string) (int64, error) {
 }
 
 func encrypt(cCtx *cli.Context) error {
-	var err error
+	return runMode(cCtx, core.Encryption)
+}
 
+func decrypt(cCtx *cli.Context) error {
+	return runMode(cCtx, core.Decryption)
+}
+
+func runMode(cCtx *cli.Context, mode core.Mode) error {
 	outputDir := cCtx.String("output")
 	overwrite := cCtx.Bool("overwrite")
-	passGenSet := cCtx.IsSet("passgenlen")
-	passGenLen := cCtx.Int("passgenlen")
 	noEmojiAndColor := cCtx.Bool("no-emoji")
 	unsafePasswordSet := cCtx.IsSet("unsafe-password")
 	password := cCtx.String("unsafe-password")
 	if unsafePasswordSet && password == "" {
 		return errors.New("--unsafe-password must not be empty")
 	}
-	if passGenSet && passGenLen < 6 {
-		return errors.New("failed to generate passphrase; length less than 6 is not secure")
+
+	var passGenSet bool
+	var passGenLen int
+	var force bool
+	if mode == core.Encryption {
+		passGenSet = cCtx.IsSet("passgenlen")
+		passGenLen = cCtx.Int("passgenlen")
+		if passGenSet && passGenLen < 6 {
+			return errors.New("failed to generate passphrase; length less than 6 is not secure")
+		}
+		if passGenSet && unsafePasswordSet {
+			return errors.New("cannot use --passgenlen together with --unsafe-password")
+		}
+	} else {
+		force = cCtx.Bool("force")
 	}
-	if passGenSet && unsafePasswordSet {
-		return errors.New("cannot use --passgenlen together with --unsafe-password")
-	}
+
 	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
 	if err != nil {
 		return err
 	}
-	paths := slices.Clone(cCtx.Args().Slice())
 
-	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
-		return err
-	}
-	outputs, err := outputPaths(paths, outputDir, core.Encryption)
+	paths, err := pathutils.ExpandGlobs(slices.Clone(cCtx.Args().Slice()))
 	if err != nil {
 		return err
 	}
-	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
+	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
+		return err
+	}
+	outputs, err := outputPaths(paths, outputDir, mode)
+	if err != nil {
+		return err
+	}
+	if err := preflightBatch(paths, outputs, overwrite); err != nil {
 		return err
 	}
 	if cCtx.Context != nil {
@@ -265,31 +297,41 @@ func encrypt(cCtx *cli.Context) error {
 			return err
 		}
 	}
+
+	prompted := false
 	fmt.Println()
 	if !unsafePasswordSet && !passGenSet {
-		if password, err = ui.AskPassword(core.Encryption, noEmojiAndColor); err != nil {
+		prompted = true
+		if password, err = ui.AskPassword(mode, noEmojiAndColor); err != nil {
 			return err
 		}
 		passGenLen = 6
 	}
 
 	startTime := time.Now()
-	if password == "" {
+	if mode == core.Encryption && password == "" {
 		if password, err = core.GeneratePassphrase(passGenLen); err != nil {
 			return fmt.Errorf("failed to generate passphrase; %w", err)
 		}
+		prefix := ""
+		if prompted {
+			prefix = "\r"
+		}
 		fmt.Printf(
-			"\r%sNOTE: using this passphrase: '%s'\n\n",
-			ui.Emoji("🔑 ", noEmojiAndColor), password,
+			"%s%sNOTE: using this passphrase: '%s'\n\n",
+			prefix, ui.Emoji("🔑 ", noEmojiAndColor), password,
 		)
 	}
 
-	err = encryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
+	if mode == core.Encryption {
+		err = encryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
+	} else {
+		err = decryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
+	}
 	if err != nil {
 		return err
 	}
 	printDoneMessage(startTime, noEmojiAndColor)
-
 	return nil
 }
 
@@ -482,76 +524,10 @@ func processBatch(
 	return joined
 }
 
-func encryptFiles(paths, outputs []string, password string, overwrite, noEmojiAndColor bool) error {
-	return encryptFilesWithMemory(paths, outputs, password, overwrite, noEmojiAndColor, 0)
-}
-
-func encryptFilesWithMemory(paths, outputs []string, password string, overwrite, noEmojiAndColor bool, maxMemory int64) error {
-	return encryptFilesContext(context.Background(), paths, outputs, password, overwrite, noEmojiAndColor, maxMemory)
-}
-
 func encryptFilesContext(ctx context.Context, paths, outputs []string, password string, overwrite, noEmojiAndColor bool, maxMemory int64) error {
 	return processBatch(ctx, paths, outputs, overwrite, noEmojiAndColor, maxMemory, "🔒", func(p core.FileProcessor, src *os.File, out string, w io.Writer) error {
 		return p.EncryptFile(src, out, password, overwrite, w)
 	})
-}
-
-func decrypt(cCtx *cli.Context) error {
-	var err error
-
-	force := cCtx.Bool("force")
-	outputDir := cCtx.String("output")
-	overwrite := cCtx.Bool("overwrite")
-	noEmojiAndColor := cCtx.Bool("no-emoji")
-	unsafePasswordSet := cCtx.IsSet("unsafe-password")
-	password := cCtx.String("unsafe-password")
-	if unsafePasswordSet && password == "" {
-		return errors.New("--unsafe-password must not be empty")
-	}
-	maxMemory, err := parseMaxMemory(cCtx.String("max-memory"))
-	if err != nil {
-		return err
-	}
-	paths := slices.Clone(cCtx.Args().Slice())
-
-	if paths, outputDir, err = pathutils.CleanAndCheckPaths(paths, outputDir); err != nil {
-		return err
-	}
-	outputs, err := outputPaths(paths, outputDir, core.Decryption)
-	if err != nil {
-		return err
-	}
-	if err := checkAnyOutputAvailable(paths, outputs, overwrite); err != nil {
-		return err
-	}
-	if cCtx.Context != nil {
-		if err := cCtx.Context.Err(); err != nil {
-			return err
-		}
-	}
-	fmt.Println()
-	if !unsafePasswordSet {
-		if password, err = ui.AskPassword(core.Decryption, noEmojiAndColor); err != nil {
-			return err
-		}
-	}
-
-	startTime := time.Now()
-	err = decryptFilesContext(cCtx.Context, paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
-	if err != nil {
-		return err
-	}
-	printDoneMessage(startTime, noEmojiAndColor)
-
-	return nil
-}
-
-func decryptFiles(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool) error {
-	return decryptFilesWithMemory(paths, outputs, password, overwrite, force, noEmojiAndColor, 0)
-}
-
-func decryptFilesWithMemory(paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool, maxMemory int64) error {
-	return decryptFilesContext(context.Background(), paths, outputs, password, overwrite, force, noEmojiAndColor, maxMemory)
 }
 
 func decryptFilesContext(ctx context.Context, paths, outputs []string, password string, overwrite, force, noEmojiAndColor bool, maxMemory int64) error {
@@ -581,7 +557,7 @@ func generate(cCtx *cli.Context) error {
 }
 
 func onUsageError(cCtx *cli.Context, err error, isSubcommand bool) error {
-	fmt.Printf("Incorrect Usage: %v\n", err)
+	fmt.Fprintf(os.Stderr, "Incorrect Usage: %v\n", err)
 	os.Exit(1)
 	return nil
 }

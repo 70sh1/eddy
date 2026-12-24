@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,7 +78,7 @@ func TestBatchesContinueAfterWorkerFailures(t *testing.T) {
 	plaintext := []byte("files after a failed worker must still be processed")
 	require.NoError(t, os.WriteFile(input, plaintext, 0o600))
 
-	err := encryptFiles([]string{missing, input}, []string{missing + ".eddy", encrypted}, "password", false, true)
+	err := encryptFilesContext(context.Background(), []string{missing, input}, []string{missing + ".eddy", encrypted}, "password", false, true, 0)
 	require.ErrorContains(t, err, "file not found")
 	require.FileExists(t, encrypted)
 	require.NoFileExists(t, missing+".eddy")
@@ -88,7 +89,7 @@ func TestBatchesContinueAfterWorkerFailures(t *testing.T) {
 	ciphertext[28] ^= 1 // Corrupt the MAC to exercise a failure after processing.
 	require.NoError(t, os.WriteFile(corrupt, ciphertext, 0o600))
 	outputs := []string{filepath.Join(dir, "missing-output"), filepath.Join(dir, "corrupt-output"), filepath.Join(dir, "decrypted")}
-	err = decryptFiles([]string{missing, corrupt, encrypted}, outputs, "password", false, false, true)
+	err = decryptFilesContext(context.Background(), []string{missing, corrupt, encrypted}, outputs, "password", false, false, true, 0)
 	require.ErrorContains(t, err, "file not found")
 	require.ErrorContains(t, err, "incorrect password or corrupt/forged data")
 	for _, output := range outputs[:2] {

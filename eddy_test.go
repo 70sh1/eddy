@@ -444,3 +444,97 @@ func TestCLISignalCleansUpTempFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIGlobsPreflightAndOutputStreams(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	run := func(extra []string, args ...string) (string, string, error) {
+		t.Helper()
+		commandArgs := append([]string{"-test.run=^TestHeadlessCLIHelper$", "--", "-n"}, extra...)
+		cmd := exec.Command(executable, append(commandArgs, args...)...)
+		cmd.Env = append(os.Environ(), "EDDY_TEST_HEADLESS_HELPER=1")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	t.Run("glob encrypt and decrypt without shell expansion", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "out")
+		require.NoError(t, os.Mkdir(outDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "backup1.txt"), []byte("one"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "backup2.txt"), []byte("two"), 0o600))
+
+		stdout, stderr, err := run([]string{"--unsafe-password", "pw"}, "e", filepath.Join(dir, "backup*.txt"))
+		require.NoError(t, err, stderr)
+		require.Contains(t, stdout, "Done in")
+		require.FileExists(t, filepath.Join(dir, "backup1.txt.eddy"))
+		require.FileExists(t, filepath.Join(dir, "backup2.txt.eddy"))
+
+		stdout, stderr, err = run([]string{"--unsafe-password", "pw", "-o", outDir}, "d", filepath.Join(dir, "backup*.eddy"))
+		require.NoError(t, err, stderr)
+		require.Contains(t, stdout, "Done in")
+		got1, err := os.ReadFile(filepath.Join(outDir, "backup1.txt"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("one"), got1)
+		got2, err := os.ReadFile(filepath.Join(outDir, "backup2.txt"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("two"), got2)
+	})
+
+	t.Run("missing and directory inputs fail before password prompt", func(t *testing.T) {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "folder")
+		require.NoError(t, os.Mkdir(sub, 0o700))
+
+		// No password supplied: must fail in preflight before prompting.
+		stdout, stderr, err := run(nil, "e", filepath.Join(dir, "missing.txt"))
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Empty(t, stdout)
+		require.Contains(t, stderr, "file not found")
+
+		stdout, stderr, err = run(nil, "e", sub)
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Empty(t, stdout)
+		require.Contains(t, stderr, "processing directories is not supported")
+	})
+
+	t.Run("valid sibling succeeds when another path has nonexistent parent", func(t *testing.T) {
+		dir := t.TempDir()
+		valid := filepath.Join(dir, "good.txt")
+		require.NoError(t, os.WriteFile(valid, []byte("ok"), 0o600))
+		missing := filepath.Join(dir, "no-such-dir", "bad.txt")
+
+		_, stderr, err := run([]string{"--unsafe-password", "pw"}, "e", valid, missing)
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Contains(t, stderr, "file not found")
+		require.FileExists(t, valid+".eddy")
+	})
+
+	t.Run("no-emoji passphrase generation has no carriage return", func(t *testing.T) {
+		dir := t.TempDir()
+		in := filepath.Join(dir, "secret.txt")
+		require.NoError(t, os.WriteFile(in, []byte("secret"), 0o600))
+
+		stdout, stderr, err := run([]string{"-g", "6"}, "e", in)
+		require.NoError(t, err, stderr)
+		require.Contains(t, stdout, "NOTE: using this passphrase:")
+		require.NotContains(t, stdout, "\r")
+	})
+
+	t.Run("usage error prints to stderr not stdout", func(t *testing.T) {
+		stdout, stderr, err := run([]string{"--not-a-real-flag"}, "e")
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		require.Equal(t, 1, exitErr.ExitCode())
+		require.Empty(t, stdout)
+		require.Contains(t, stderr, "Incorrect Usage:")
+	})
+}
