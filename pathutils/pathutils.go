@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/rivo/uniseg"
 )
@@ -22,16 +23,50 @@ func hasDuplicates(s []string) bool {
 }
 
 func FilenameOverflow(s string, n int) string {
-	charCount := uniseg.GraphemeClusterCount(s)
-	if charCount < n {
-		return s
+	if n <= 0 {
+		return ""
 	}
 	gr := uniseg.NewGraphemes(s)
-	for range n {
-		gr.Next()
+	count := 0
+	to := 0
+	for gr.Next() {
+		if count == n {
+			return s[:to] + "..."
+		}
+		_, to = gr.Positions()
+		count++
 	}
-	_, to := gr.Positions()
-	return s[:to] + "..."
+	return s
+}
+
+// ExpandGlobs expands wildcard patterns (*, ?, [...]) for arguments that do not
+// already exist literally on disk. Unmatched patterns stay as-is so callers
+// report a normal missing-file error.
+func ExpandGlobs(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return paths, nil
+	}
+	expanded := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" || !strings.ContainsAny(p, "*?[") {
+			expanded = append(expanded, p)
+			continue
+		}
+		if _, err := os.Lstat(p); err == nil {
+			expanded = append(expanded, p)
+			continue
+		}
+		matches, err := filepath.Glob(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pattern %q: %w", p, err)
+		}
+		if len(matches) == 0 {
+			expanded = append(expanded, p)
+			continue
+		}
+		expanded = append(expanded, matches...)
+	}
+	return expanded, nil
 }
 
 // Cleans given paths and outputDir (which is also assumed to be a path) and checks for duplicates.

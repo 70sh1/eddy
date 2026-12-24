@@ -47,8 +47,50 @@ func TestHasDuplicates(t *testing.T) {
 
 func TestFilenameOverflowPreservesGraphemeClusters(t *testing.T) {
 	require.Equal(t, "short", FilenameOverflow("short", 25))
+	require.Equal(t, "2026-12-24_backup_001.txt", FilenameOverflow("2026-12-24_backup_001.txt", 25))
+	require.Equal(t, "2026-12-24_backup_001.txt...", FilenameOverflow("2026-12-24_backup_001.txt!", 25))
+	require.Equal(t, "a\u0301b", FilenameOverflow("a\u0301b", 2))
 	require.Equal(t, "a\u0301b...", FilenameOverflow("a\u0301bc", 2))
+	require.Equal(t, "👩🏽‍💻", FilenameOverflow("👩🏽‍💻", 1))
 	require.Equal(t, "👩🏽‍💻...", FilenameOverflow("👩🏽‍💻ab", 1))
+	require.Equal(t, "", FilenameOverflow("abc", 0))
+}
+
+func TestExpandGlobs(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "backup1.txt")
+	b := filepath.Join(dir, "backup2.txt")
+	other := filepath.Join(dir, "notes.txt")
+	for _, p := range []string{a, b, other} {
+		require.NoError(t, os.WriteFile(p, []byte("data"), 0o600))
+	}
+
+	got, err := ExpandGlobs([]string{filepath.Join(dir, "backup*")})
+	require.NoError(t, err)
+	require.Equal(t, []string{a, b}, got)
+
+	// Unmatched pattern stays verbatim so downstream reports file not found.
+	unmatched := filepath.Join(dir, "missing*")
+	got, err = ExpandGlobs([]string{unmatched})
+	require.NoError(t, err)
+	require.Equal(t, []string{unmatched}, got)
+
+	// Malformed pattern returns an error.
+	_, err = ExpandGlobs([]string{filepath.Join(dir, "[broken")})
+	require.ErrorContains(t, err, "invalid pattern")
+
+	// Empty path is preserved for CleanAndCheckPaths validation.
+	got, err = ExpandGlobs([]string{"", a})
+	require.NoError(t, err)
+	require.Equal(t, []string{"", a}, got)
+
+	// Literal file containing glob metacharacters is not expanded if it exists.
+	literal := filepath.Join(dir, "file[1].txt")
+	if err := os.WriteFile(literal, []byte("lit"), 0o600); err == nil {
+		got, err = ExpandGlobs([]string{literal})
+		require.NoError(t, err)
+		require.Equal(t, []string{literal}, got)
+	}
 }
 
 func TestCleanAndCheckPaths(t *testing.T) {

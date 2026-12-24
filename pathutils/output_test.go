@@ -289,11 +289,18 @@ func TestCheckDistinctOutputsZeroDiskASCIIFastPath(t *testing.T) {
 		filepath.Join(roDir, "alpha.eddy"),
 		filepath.Join(roDir, "beta.eddy"),
 		filepath.Join(roDir, "gamma_123.eddy"),
+		filepath.Join(roDir, "café.eddy"),
 	}
 	require.NoError(t, CheckDistinctOutputs(paths))
 
 	// Exact duplicate must still be caught without touching disk.
 	require.ErrorContains(t, CheckDistinctOutputs([]string{paths[0], paths[1], paths[0]}), "duplicate output destinations")
+
+	// Nonexistent parent directory does not abort checking other paths.
+	require.NoError(t, CheckDistinctOutputs([]string{
+		filepath.Join(roDir, "alpha.eddy"),
+		filepath.Join(dir, "no-such-dir", "beta.eddy"),
+	}))
 }
 
 func TestTrackTempPathAndCleanup(t *testing.T) {

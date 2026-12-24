@@ -84,6 +84,9 @@ func CheckDistinctOutputs(paths []string) error {
 		if dir == nil {
 			info, err := os.Stat(parent)
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
 				return fmt.Errorf("checking output directory: %w", err)
 			}
 			for _, candidate := range directories {
@@ -113,35 +116,62 @@ func CheckDistinctOutputs(paths []string) error {
 
 func checkOutputNames(paths []string) error {
 	seen := make(map[string]struct{}, len(paths))
-	allASCII := true
-	for _, path := range paths {
+	safe := make([]bool, len(paths))
+	keys := make([]string, len(paths))
+	counts := make(map[string]int, len(paths))
+	hasWindowsTilde := false
+
+	for i, path := range paths {
 		base := filepath.Base(path)
 		if _, dup := seen[base]; dup {
 			return fmt.Errorf("duplicate output destinations are not allowed: %s", path)
 		}
 		seen[base] = struct{}{}
-		if allASCII && !isSafeASCIIBasename(base) {
-			allASCII = false
+		safe[i] = isSafeASCIIBasename(base)
+		if runtime.GOOS == "windows" && strings.IndexByte(base, '~') >= 0 {
+			hasWindowsTilde = true
 		}
+		k := collisionKey(base)
+		keys[i] = k
+		counts[k]++
 	}
 
-	if allASCII {
-		counts := make(map[string]int, len(paths))
-		for _, path := range paths {
-			counts[asciiLower(filepath.Base(path))]++
-		}
-		var ambiguous []string
-		for _, path := range paths {
-			if counts[asciiLower(filepath.Base(path))] >= 2 {
-				ambiguous = append(ambiguous, path)
-			}
-		}
-		if len(ambiguous) == 0 {
-			return nil
-		}
-		return probeOutputNames(ambiguous)
+	if hasWindowsTilde {
+		return probeOutputNames(paths)
 	}
-	return probeOutputNames(paths)
+
+	var toProbe []string
+	for i, path := range paths {
+		if !safe[i] || counts[keys[i]] >= 2 {
+			toProbe = append(toProbe, path)
+		}
+	}
+	if len(toProbe) < 2 {
+		return nil
+	}
+	return probeOutputNames(toProbe)
+}
+
+func collisionKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteByte(byte(r + ('a' - 'A')))
+		case r == '\u212A': // Kelvin sign folds to ASCII 'k'
+			b.WriteByte('k')
+		case r == '\u017F': // Latin small letter long s folds to ASCII 's'
+			b.WriteByte('s')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	key := b.String()
+	if runtime.GOOS == "windows" {
+		key = strings.TrimRight(key, ". ")
+	}
+	return key
 }
 
 func isSafeASCIIBasename(base string) bool {
@@ -174,22 +204,6 @@ func isSafeASCIIBasename(base string) bool {
 		}
 	}
 	return true
-}
-
-func asciiLower(s string) string {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			b := []byte(s)
-			for j := i; j < len(b); j++ {
-				if b[j] >= 'A' && b[j] <= 'Z' {
-					b[j] += 'a' - 'A'
-				}
-			}
-			return string(b)
-		}
-	}
-	return s
 }
 
 func probeOutputNames(paths []string) error {
