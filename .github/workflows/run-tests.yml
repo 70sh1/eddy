@@ -24,11 +24,18 @@ jobs:
         with:
           go-version: "1.26.x"
 
-      - name: Install dependencies
-        run: go get .
+      - name: Download dependencies
+        run: go mod download
 
-      - name: Run fmt
-        run: go fmt ./...
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Run vet
         run: go vet ./...
