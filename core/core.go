@@ -82,31 +82,6 @@ type processor struct {
 	scryptSalt []byte
 }
 
-// Creates new ChaCha20-BLAKE2b processor with underlying "source" file.
-func newProcessor(source *os.File, password string, mode Mode) (*processor, error) {
-	var headerSource io.Reader = source
-	if mode == Encryption {
-		headerSource = rand.Reader
-	}
-
-	var hdr [chacha20.NonceSize + 16]byte
-	n, err := io.ReadFull(headerSource, hdr[:])
-	if err != nil {
-		if n < chacha20.NonceSize {
-			return nil, fmt.Errorf("error generating/reading nonce: %w", err)
-		}
-		return nil, fmt.Errorf("error generating/reading salt: %w", err)
-	}
-
-	nonce := append([]byte(nil), hdr[:chacha20.NonceSize]...)
-	salt := append([]byte(nil), hdr[chacha20.NonceSize:]...)
-	proc, key, err := newProcessorWithKey(source, password, nonce, salt, deriveKey)
-	if len(key) > 0 {
-		clear(key)
-	}
-	return proc, err
-}
-
 func newProcessorWithKey(source *os.File, password string, nonce, salt []byte, derive func(string, []byte) ([]byte, error)) (*processor, []byte, error) {
 	key, err := derive(password, salt)
 	if err != nil {
@@ -133,14 +108,10 @@ func newProcessorWithKey(source *os.File, password string, nonce, salt []byte, d
 
 // Derives a key using scrypt KDF with an off-heap scratch arena released immediately.
 func deriveKey(password string, salt []byte) ([]byte, error) {
-	return deriveKeyWithPlan(password, salt, 0)
-}
-
-func deriveKeyWithPlan(password string, salt []byte, forcedStride int) ([]byte, error) {
 	if len(salt) != 16 {
 		return nil, errors.New("wrong scrypt salt length")
 	}
-	_, stride := resolveKDFPlan(1, 0, forcedStride)
+	_, stride := resolveKDFPlan(1, 0)
 	arena := allocOffHeap(scryptFullBytes / stride)
 	defer arena.release()
 	return scryptKeyWithScratch(password, salt, arena.words, stride)

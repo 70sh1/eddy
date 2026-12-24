@@ -16,37 +16,29 @@ import (
 )
 
 func TestFileProcessorSelection(t *testing.T) {
-	source, err := os.CreateTemp(t.TempDir(), "input")
-	require.NoError(t, err)
-	defer source.Close()
-	require.NoError(t, source.Truncate(pipelineMinSize+headerLen))
 	for _, tc := range []struct {
 		procs, files int
-		offset       int64
+		isRegular    bool
+		remaining    int64
 		want         bool
 	}{
-		{1, 1, 0, false}, {2, 1, 0, true}, {4, 2, 0, true}, {4, 3, 0, false},
-		{10, 8, 0, false}, {2, 0, 0, true}, {2, -1, 0, true},
-		{2, 1, headerLen, true}, {2, 1, headerLen + 1, false},
+		{1, 1, true, pipelineMinSize, false},
+		{2, 1, true, pipelineMinSize, true},
+		{4, 2, true, pipelineMinSize, true},
+		{4, 3, true, pipelineMinSize, false},
+		{10, 8, true, pipelineMinSize, false},
+		{2, 0, true, pipelineMinSize, true},
+		{2, -1, true, pipelineMinSize, true},
+		{2, 1, true, pipelineMinSize - 1, false},
+		{2, 1, false, pipelineMinSize, false},
 	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			previous := runtime.GOMAXPROCS(tc.procs)
 			defer runtime.GOMAXPROCS(previous)
-			_, err := source.Seek(tc.offset, io.SeekStart)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, NewFileProcessor(tc.files).usePipeline(source))
-			offset, err := source.Seek(0, io.SeekCurrent)
-			require.NoError(t, err)
-			require.Equal(t, tc.offset, offset, "selection must not move input")
+			usePipe, _, _ := NewFileProcessor(tc.files).pipelinePlan(tc.isRegular, tc.remaining, true)
+			require.Equal(t, tc.want, usePipe)
 		})
 	}
-	require.NoError(t, source.Close())
-	require.False(t, FileProcessor{}.usePipeline(source))
-	reader, writer, err := os.Pipe()
-	require.NoError(t, err)
-	defer reader.Close()
-	defer writer.Close()
-	require.False(t, FileProcessor{}.usePipeline(reader))
 }
 
 // Exercise the actual file paths on both sides of the selection threshold.
@@ -323,33 +315,73 @@ func TestSmallFileFastPathAndPreKDFFailFast(t *testing.T) {
 
 func TestSmallFileGrowthSpillFallback(t *testing.T) {
 	dir := t.TempDir()
-	in := filepath.Join(dir, "growing.bin")
-	require.NoError(t, os.WriteFile(in, patternData(128), 0o600))
+	fullPlain := patternData(smallFileMax + 4096)
 
-	src, err := os.Open(in)
-	require.NoError(t, err)
-	defer src.Close()
-
-	// Append data after Stat() saw <= smallFileMax? Re-open after appending while keeping offset at 0?
-	// Even simpler: seek offset 0 after opening with small initial file, then append > smallFileMax before EncryptFile!
-	extra := patternData(smallFileMax + 1024)
-	fWrite, err := os.OpenFile(in, os.O_WRONLY|os.O_TRUNC, 0o600)
-	require.NoError(t, err)
-	_, err = fWrite.Write(extra)
-	require.NoError(t, err)
-	require.NoError(t, fWrite.Close())
-
-	encPath := in + ".eddy"
-	require.NoError(t, EncryptFile(src, encPath, password, false, io.Discard))
-
-	encSrc, err := os.Open(encPath)
+	// Encrypt spill: file starts <= smallFileMax at Stat(), then grows past smallFileMax
+	// after KDF and before the small-file read.
+	encInput := filepath.Join(dir, "growing.bin")
+	require.NoError(t, os.WriteFile(encInput, fullPlain[:128], 0o600))
+	encSrc, err := os.Open(encInput)
 	require.NoError(t, err)
 	defer encSrc.Close()
+
+	var encHookRan bool
+	var encProgressBytes int
+	encProc := FileProcessor{
+		onBeforeRead: func() {
+			encHookRan = true
+			f, err := os.OpenFile(encInput, os.O_WRONLY|os.O_TRUNC, 0o600)
+			require.NoError(t, err)
+			_, err = f.Write(fullPlain)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		},
+	}
+	encPath := encInput + ".eddy"
+	encProg := writerFunc(func(b []byte) (int, error) {
+		encProgressBytes += len(b)
+		return len(b), nil
+	})
+	require.NoError(t, encProc.EncryptFile(encSrc, encPath, password, false, encProg))
+	require.True(t, encHookRan)
+	require.Equal(t, len(fullPlain), encProgressBytes)
+
+	fullCiphertext, err := os.ReadFile(encPath)
+	require.NoError(t, err)
+	require.Equal(t, headerLen+len(fullPlain), len(fullCiphertext))
+
+	// Decrypt spill: ciphertext file starts with header + 128 bytes at Stat(), then
+	// grows to the full valid ciphertext before the small-file read.
+	decInput := filepath.Join(dir, "growing.eddy")
+	require.NoError(t, os.WriteFile(decInput, fullCiphertext[:headerLen+128], 0o600))
+	decSrc, err := os.Open(decInput)
+	require.NoError(t, err)
+	defer decSrc.Close()
+
+	var decHookRan bool
+	var decProgressBytes int
+	decProc := FileProcessor{
+		onBeforeRead: func() {
+			decHookRan = true
+			f, err := os.OpenFile(decInput, os.O_WRONLY|os.O_APPEND, 0o600)
+			require.NoError(t, err)
+			_, err = f.Write(fullCiphertext[headerLen+128:])
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		},
+	}
 	decPath := filepath.Join(dir, "dec.bin")
-	require.NoError(t, DecryptFile(encSrc, decPath, password, false, false, io.Discard))
+	decProg := writerFunc(func(b []byte) (int, error) {
+		decProgressBytes += len(b)
+		return len(b), nil
+	})
+	require.NoError(t, decProc.DecryptFile(decSrc, decPath, password, false, false, decProg))
+	require.True(t, decHookRan)
+	require.Equal(t, len(fullPlain), decProgressBytes)
+
 	got, err := os.ReadFile(decPath)
 	require.NoError(t, err)
-	require.Equal(t, extra, got)
+	require.Equal(t, fullPlain, got)
 }
 
 func TestBatchMixedWorkloadAndUniqueSalts(t *testing.T) {

@@ -12,33 +12,6 @@ import (
 	"github.com/70sh1/eddy/pathutils"
 )
 
-type encryptor processor
-
-// Reads up to len(b) bytes from encryptor's source (file) into buffer b, truncates it if n < len(b),
-// XOR it, updates the encryptor's MAC with the resulting slice,
-// returns number of bytes read and error.
-func (e *encryptor) Read(b []byte) (int, error) {
-	n, err := e.source.Read(b)
-	if err != nil {
-		return n, err
-	}
-	b = b[:n]
-	e.c.XORKeyStream(b, b)
-	err = e.updateMac(b)
-	return n, err
-}
-
-func (e *encryptor) updateMac(data []byte) error {
-	n, err := e.blake.Write(data)
-	if err != nil {
-		return err
-	}
-	if n != len(data) {
-		return errors.New("could not write all bytes to mac")
-	}
-	return nil
-}
-
 // EncryptFile stages encrypted output privately and publishes it when complete.
 // Unless overwrite is true, an existing destination is never replaced.
 func EncryptFile(source *os.File, pathOut, password string, overwrite bool, progress io.Writer) error {
@@ -72,10 +45,12 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 
 	var isRegular bool
+	var srcOffset int64
 	var remaining int64
 	if sourceInfo.Mode().IsRegular() {
 		if offset, seekErr := source.Seek(0, io.SeekCurrent); seekErr == nil {
 			isRegular = true
+			srcOffset = offset
 			remaining = max(0, sourceInfo.Size()-offset)
 			if remaining > MaxPayloadSize {
 				return ErrFileTooLarge
@@ -99,8 +74,11 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 		return err
 	}
 	defer clear(key)
-	enc := (*encryptor)(proc)
 	prog := wrapProgress(progress)
+
+	if p.onBeforeRead != nil {
+		p.onBeforeRead()
+	}
 
 	var prefix []byte
 	if isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
@@ -120,14 +98,14 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			copy(buf[:12], enc.nonce)
-			copy(buf[12:28], enc.scryptSalt)
+			copy(buf[:12], proc.nonce)
+			copy(buf[12:28], proc.scryptSalt)
 			ct := buf[headerLen : headerLen+n]
-			enc.c.XORKeyStream(ct, ct)
-			if err := enc.updateMac(ct); err != nil {
+			proc.c.XORKeyStream(ct, ct)
+			if err := writeComplete(proc.blake, ct); err != nil {
 				return err
 			}
-			enc.blake.Sum(buf[28:28])
+			proc.blake.Sum(buf[28:28])
 
 			tmpFile, err := os.CreateTemp(filepath.Dir(pathOut), "*.tmp")
 			if err != nil {
@@ -172,8 +150,8 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 
 	var header [headerLen]byte
-	copy(header[:12], enc.nonce)
-	copy(header[12:28], enc.scryptSalt)
+	copy(header[:12], proc.nonce)
+	copy(header[12:28], proc.scryptSalt)
 	if err := writeComplete(tmpFile, header[:]); err != nil {
 		return err
 	}
@@ -194,12 +172,12 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			dst:          dst,
 			src:          source,
 			srcFile:      source,
-			srcOffset:    0,
+			srcOffset:    srcOffset,
 			fileSize:     remaining,
 			key:          key,
-			nonce:        enc.nonce,
+			nonce:        proc.nonce,
 			startCounter: 1,
-			mac:          enc.blake,
+			mac:          proc.blake,
 			decrypt:      false,
 			chunkSize:    chunkSize,
 			stripes:      stripes,
@@ -216,13 +194,13 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 			dst:        dst,
 			src:        r,
 			srcFile:    source,
-			srcOffset:  0,
+			srcOffset:  srcOffset,
 			isRegular:  isRegular,
 			remaining:  remaining,
-			stream:     enc.c,
+			stream:     proc.c,
 			key:        key,
-			nonce:      enc.nonce,
-			mac:        enc.blake,
+			nonce:      proc.nonce,
+			mac:        proc.blake,
 			decrypt:    false,
 			canPromote: p.batch != nil && isRegular && prefix == nil,
 		})
@@ -235,7 +213,7 @@ func (p FileProcessor) EncryptFile(source *os.File, pathOut, password string, ov
 	}
 
 	var tagBuf [64]byte
-	tag := enc.blake.Sum(tagBuf[:0])
+	tag := proc.blake.Sum(tagBuf[:0])
 	if _, err := tmpFile.WriteAt(tag, int64(headerLen-len(tag))); err != nil {
 		return err
 	}

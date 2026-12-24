@@ -69,10 +69,12 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 	}
 
 	var isRegular bool
+	var srcOffset int64 = headerLen
 	var remaining int64
 	if sourceInfo.Mode().IsRegular() {
 		if offset, seekErr := source.Seek(0, io.SeekCurrent); seekErr == nil {
 			isRegular = true
+			srcOffset = offset
 			remaining = max(0, sourceInfo.Size()-offset)
 			if remaining > MaxPayloadSize {
 				return ErrFileTooLarge
@@ -94,6 +96,10 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 	}
 	defer clear(key)
 	prog := wrapProgress(progress)
+
+	if p.onBeforeRead != nil {
+		p.onBeforeRead()
+	}
 
 	var prefix []byte
 	if !force && isRegular && remaining <= smallFileMax && (p.minSize <= 0 || remaining < p.minSize) {
@@ -186,7 +192,7 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 			dst:          dst,
 			src:          source,
 			srcFile:      source,
-			srcOffset:    headerLen,
+			srcOffset:    srcOffset,
 			fileSize:     remaining,
 			key:          key,
 			nonce:        nonce,
@@ -212,7 +218,7 @@ func (p FileProcessor) DecryptFile(source *os.File, pathOut, password string, fo
 			dst:        dst,
 			src:        ciphertext,
 			srcFile:    source,
-			srcOffset:  headerLen,
+			srcOffset:  srcOffset,
 			isRegular:  isRegular,
 			remaining:  remaining,
 			stream:     proc.c,

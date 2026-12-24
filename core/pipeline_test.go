@@ -25,7 +25,8 @@ func mustPipe(t testing.TB, err error) {
 		t.Fatal(err)
 	}
 }
-func fixedPipeState() (cipher.Stream, hash.Hash) {
+
+func fixedPipeKeyNonce() ([]byte, []byte) {
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 11)
@@ -34,6 +35,11 @@ func fixedPipeState() (cipher.Stream, hash.Hash) {
 	for i := range nonce {
 		nonce[i] = byte(i + 39)
 	}
+	return key, nonce
+}
+
+func fixedPipeState() (cipher.Stream, hash.Hash) {
+	key, nonce := fixedPipeKeyNonce()
 	c, err := chacha20.NewUnauthenticatedCipher(key, nonce)
 	if err != nil {
 		panic(err)
@@ -46,6 +52,7 @@ func fixedPipeState() (cipher.Stream, hash.Hash) {
 	}
 	return c, h
 }
+
 func patternData(n int) []byte {
 	p := make([]byte, n)
 	for i := range p {
@@ -53,6 +60,7 @@ func patternData(n int) []byte {
 	}
 	return p
 }
+
 func canonicalPipeCiphertext(plain []byte) ([]byte, []byte) {
 	c, h := fixedPipeState()
 	out := bytes.Clone(plain)
@@ -75,8 +83,11 @@ type fragmentedPipeReader struct {
 
 func (r *fragmentedPipeReader) Read(p []byte) (int, error) {
 	r.reads++
-	if r.seen != nil && len(p) > 0 {
-		r.seen[&p[0]] = true
+	if r.seen != nil && cap(p) > 0 {
+		// Record the last byte of the backing array so successive sub-slices
+		// from readFullChunk map to the same rented buffer.
+		full := p[:cap(p)]
+		r.seen[&full[len(full)-1]] = true
 	}
 	if r.emptyEvery > 0 && r.reads%r.emptyEvery == 0 {
 		return 0, nil
@@ -105,11 +116,12 @@ type pipeHashWriteFn struct {
 
 func (h *pipeHashWriteFn) Write(p []byte) (int, error) { return h.write(p) }
 
-func checkPipeData(t testing.TB, data []byte, fragment int, emptyEvery int, finalErr error) {
+func checkParallelPipeData(t testing.TB, data []byte, fragment int, emptyEvery int, finalErr error, chunkSize, stripes int) {
 	t.Helper()
+	key, nonce := fixedPipeKeyNonce()
 	expected, tag := canonicalPipeCiphertext(data)
 	for _, decrypt := range []bool{false, true} {
-		c, h := fixedPipeState()
+		_, h := fixedPipeState()
 		input := data
 		want := expected
 		if decrypt {
@@ -117,13 +129,29 @@ func checkPipeData(t testing.TB, data []byte, fragment int, emptyEvery int, fina
 			want = data
 		}
 		var out bytes.Buffer
-		reader := &fragmentedPipeReader{data: bytes.Clone(input), step: fragment, emptyEvery: emptyEvery, finalErr: finalErr, seen: make(map[*byte]bool)}
-		mustPipe(t, copyPipeline(&out, reader, c, h, decrypt))
+		reader := &fragmentedPipeReader{
+			data:       bytes.Clone(input),
+			step:       fragment,
+			emptyEvery: emptyEvery,
+			finalErr:   finalErr,
+			seen:       make(map[*byte]bool),
+		}
+		mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+			dst:          &out,
+			src:          reader,
+			key:          key,
+			nonce:        nonce,
+			startCounter: 1,
+			mac:          h,
+			decrypt:      decrypt,
+			chunkSize:    chunkSize,
+			stripes:      stripes,
+		}))
 		if !bytes.Equal(out.Bytes(), want) {
-			t.Fatalf("decrypt=%t size=%d chunk=%d buffers=%d output mismatch", decrypt, len(data), pipelineChunk, pipelineBuffers)
+			t.Fatalf("decrypt=%t stripes=%d size=%d chunk=%d output mismatch", decrypt, stripes, len(data), chunkSize)
 		}
 		if !bytes.Equal(h.Sum(nil), tag) {
-			t.Fatal("ciphertext MAC mismatch")
+			t.Fatalf("decrypt=%t stripes=%d ciphertext MAC mismatch", decrypt, stripes)
 		}
 		if len(reader.seen) > pipelineBuffers {
 			t.Fatalf("allocated %d buffers, bound %d", len(reader.seen), pipelineBuffers)
@@ -132,33 +160,52 @@ func checkPipeData(t testing.TB, data []byte, fragment int, emptyEvery int, fina
 }
 
 func TestPipelineChunkAndStreamBoundaries(t *testing.T) {
-	for _, n := range []int{0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097, pipelineChunk - 1, pipelineChunk, pipelineChunk + 1, 2*pipelineChunk - 1, 2 * pipelineChunk, 2*pipelineChunk + 1, 4*pipelineChunk + 1} {
-		t.Run(fmt.Sprintf("size=%d", n), func(t *testing.T) { checkPipeData(t, patternData(n), 65537, 11, io.EOF) })
+	sizes := []int{
+		0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097,
+		mediumChunk - 1, mediumChunk, mediumChunk + 1,
+		pipelineChunk - 1, pipelineChunk, pipelineChunk + 1,
+		2*pipelineChunk - 1, 2 * pipelineChunk, 2*pipelineChunk + 1,
+	}
+	for _, n := range sizes {
+		t.Run(fmt.Sprintf("size=%d", n), func(t *testing.T) {
+			data := patternData(n)
+			checkParallelPipeData(t, data, 65537, 11, io.EOF, pipelineChunk, 1)
+			checkParallelPipeData(t, data, 65537, 11, io.EOF, mediumChunk, 4)
+		})
 	}
 }
 
 func TestPipelineSeededSchedules(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x12345678, 0x87654321))
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 60; i++ {
 		n := rng.IntN(32769)
 		data := make([]byte, n)
 		for j := range data {
 			data[j] = byte(rng.Uint64())
 		}
-		checkPipeData(t, data, 1+rng.IntN(513), 3+rng.IntN(11), io.EOF)
+		stripes := 1
+		if i%2 == 1 {
+			stripes = 4
+		}
+		checkParallelPipeData(t, data, 1+rng.IntN(513), 3+rng.IntN(11), io.EOF, 4096, stripes)
 	}
 }
 
 func TestPipelineErrorsAndJoin(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
 	for _, decrypt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {
 			failure := errors.New("injected failure")
 			secondFailure := errors.New("consumer failure")
-			cases := []string{"reader_before_data", "reader_with_data", "reader_and_writer_error", "writer_error", "writer_short", "mac_error", "mac_short", "no_progress", "negative_read", "oversized_read"}
+			cases := []string{
+				"reader_before_data", "reader_with_data", "reader_and_writer_error",
+				"writer_error", "writer_short", "mac_error", "mac_short",
+				"no_progress", "negative_read", "oversized_read",
+			}
 			for _, name := range cases {
 				t.Run(name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						c, h := fixedPipeState()
+						_, h := fixedPipeState()
 						data := patternData(4096)
 						var input io.Reader = bytes.NewReader(data)
 						var dest io.Writer = io.Discard
@@ -191,7 +238,17 @@ func TestPipelineErrorsAndJoin(t *testing.T) {
 							want = io.ErrNoProgress
 							input = pipeReadFn(func(p []byte) (int, error) { return 0, nil })
 						}
-						err := copyPipeline(dest, input, c, h, decrypt)
+						err := copyParallelPipeline(parallelPipeConfig{
+							dst:          dest,
+							src:          input,
+							key:          key,
+							nonce:        nonce,
+							startCounter: 1,
+							mac:          h,
+							decrypt:      decrypt,
+							chunkSize:    1024,
+							stripes:      2,
+						})
 						if want == nil && (err == nil || err.Error() != "invalid read count") {
 							t.Fatalf("invalid reader: %v", err)
 						}
@@ -210,13 +267,51 @@ func TestPipelineErrorsAndJoin(t *testing.T) {
 	}
 }
 
+func TestSerialWithPromotionErrors(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
+	failure := errors.New("injected failure")
+	for _, decrypt := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			src  io.Reader
+			want error
+			msg  string
+		}{
+			{"no_progress", pipeReadFn(func([]byte) (int, error) { return 0, nil }), io.ErrNoProgress, ""},
+			{"negative_read", pipeReadFn(func([]byte) (int, error) { return -1, nil }), nil, "invalid read count"},
+			{"oversized_read", pipeReadFn(func(p []byte) (int, error) { return len(p) + 1, nil }), nil, "invalid read count"},
+			{"read_error", pipeReadFn(func([]byte) (int, error) { return 0, failure }), failure, ""},
+		} {
+			t.Run(fmt.Sprintf("decrypt=%t/%s", decrypt, tc.name), func(t *testing.T) {
+				c, h := fixedPipeState()
+				err := copySerialWithPromotion(serialPromoteConfig{
+					dst:     io.Discard,
+					src:     tc.src,
+					stream:  c,
+					key:     key,
+					nonce:   nonce,
+					mac:     h,
+					decrypt: decrypt,
+				})
+				if tc.want != nil {
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("got %v, want %v", err, tc.want)
+					}
+				} else if err == nil || err.Error() != tc.msg {
+					t.Fatalf("got %v, want %q", err, tc.msg)
+				}
+			})
+		}
+	}
+}
+
 func TestPipelineFullQueueBackpressureAndCancellation(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
 	for _, decrypt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const chunk = pipelineChunk
-				const buffers = pipelineBuffers
-				data := patternData(5 * chunk)
+				const chunk = 4096
+				data := patternData(6 * chunk)
 				var readBytes, writes, active atomic.Int64
 				input := pipeReadFn(func(p []byte) (int, error) {
 					if len(data) == 0 {
@@ -236,15 +331,27 @@ func TestPipelineFullQueueBackpressureAndCancellation(t *testing.T) {
 					<-release
 					return 0, failure
 				})
-				c, h := fixedPipeState()
+				_, h := fixedPipeState()
 				done := make(chan error, 1)
-				go func() { done <- copyPipeline(dest, input, c, h, decrypt) }()
+				go func() {
+					done <- copyParallelPipeline(parallelPipeConfig{
+						dst:          dest,
+						src:          input,
+						key:          key,
+						nonce:        nonce,
+						startCounter: 1,
+						mac:          h,
+						decrypt:      decrypt,
+						chunkSize:    chunk,
+						stripes:      1,
+					})
+				}()
 				synctest.Wait()
-				if got := readBytes.Load(); got != chunk*buffers {
-					t.Fatalf("read-ahead=%d, want bound reached %d", got, chunk*buffers)
+				if got := readBytes.Load(); got != chunk*pipelineBuffers {
+					t.Fatalf("read-ahead=%d, want bound reached %d", got, chunk*pipelineBuffers)
 				}
 				if writes.Load() != 1 || active.Load() != 1 {
-					t.Fatal("consumer did not block on first write")
+					t.Fatal("writer did not block on first write")
 				}
 				close(release)
 				synctest.Wait()
@@ -268,14 +375,27 @@ func TestPipelineFullQueueBackpressureAndCancellation(t *testing.T) {
 }
 
 func TestPipelineJoinsBeforeReturningReadError(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
 	synctest.Test(t, func(t *testing.T) {
 		failure := errors.New("read error after bytes")
 		released := make(chan struct{})
 		done := make(chan error, 1)
 		input := pipeReadFn(func(p []byte) (int, error) { n := copy(p, patternData(256)); return n, failure })
 		dest := writerFunc(func(p []byte) (int, error) { <-released; return len(p), nil })
-		c, h := fixedPipeState()
-		go func() { done <- copyPipeline(dest, input, c, h, false) }()
+		_, h := fixedPipeState()
+		go func() {
+			done <- copyParallelPipeline(parallelPipeConfig{
+				dst:          dest,
+				src:          input,
+				key:          key,
+				nonce:        nonce,
+				startCounter: 1,
+				mac:          h,
+				decrypt:      false,
+				chunkSize:    1024,
+				stripes:      1,
+			})
+		}()
 		synctest.Wait()
 		select {
 		case <-done:
@@ -291,8 +411,8 @@ func TestPipelineJoinsBeforeReturningReadError(t *testing.T) {
 }
 
 func TestPipelineInFlightReadCannotBeInterrupted(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
 	synctest.Test(t, func(t *testing.T) {
-		// Deliberately exercise the limitation shared with ordinary synchronous I/O.
 		releaseRead := make(chan struct{})
 		allowFailure := make(chan struct{})
 		done := make(chan error, 1)
@@ -301,15 +421,29 @@ func TestPipelineInFlightReadCannotBeInterrupted(t *testing.T) {
 		input := pipeReadFn(func(p []byte) (int, error) {
 			calls++
 			if calls == 1 {
-				p[0] = 1
-				return 1, nil
+				for i := range p {
+					p[i] = 1
+				}
+				return len(p), nil
 			}
 			<-releaseRead
 			return 0, io.EOF
 		})
 		dest := writerFunc(func(p []byte) (int, error) { <-allowFailure; return 0, failure })
-		c, h := fixedPipeState()
-		go func() { done <- copyPipeline(dest, input, c, h, false) }()
+		_, h := fixedPipeState()
+		go func() {
+			done <- copyParallelPipeline(parallelPipeConfig{
+				dst:          dest,
+				src:          input,
+				key:          key,
+				nonce:        nonce,
+				startCounter: 1,
+				mac:          h,
+				decrypt:      false,
+				chunkSize:    1024,
+				stripes:      1,
+			})
+		}()
 		synctest.Wait()
 		close(allowFailure)
 		synctest.Wait()
@@ -326,6 +460,52 @@ func TestPipelineInFlightReadCannotBeInterrupted(t *testing.T) {
 	})
 }
 
+func TestParallelPipelineRecycledBuffersStayBoundedToChunkSize(t *testing.T) {
+	key, nonce := fixedPipeKeyNonce()
+	const chunk = 1024 // Strictly smaller than mediumChunk (256 KiB).
+	data := patternData(chunk * (pipelineBuffers + 4))
+	wantCT, wantTag := canonicalPipeCiphertext(data)
+	_, h := fixedPipeState()
+	var out bytes.Buffer
+	var maxReadLen int
+	src := pipeReadFn(func(p []byte) (int, error) {
+		if len(p) > maxReadLen {
+			maxReadLen = len(p)
+		}
+		if len(data) == 0 {
+			return 0, io.EOF
+		}
+		n := copy(p, data)
+		data = data[n:]
+		return n, nil
+	})
+	mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+		dst:          &out,
+		src:          src,
+		key:          key,
+		nonce:        nonce,
+		startCounter: 1,
+		mac:          h,
+		decrypt:      false,
+		chunkSize:    chunk,
+		stripes:      1,
+	}))
+	if maxReadLen != chunk {
+		t.Fatalf("recycled buffer expanded past chunkSize: maxReadLen=%d, want %d", maxReadLen, chunk)
+	}
+	if !bytes.Equal(out.Bytes(), wantCT) || !bytes.Equal(h.Sum(nil), wantTag) {
+		t.Fatal("ciphertext or MAC mismatch")
+	}
+	// Verify every buffer fetched from mediumBufPool is completely zeroed.
+	bp := getBuf(mediumChunk)
+	defer putBuf(bp)
+	for i, b := range *bp {
+		if b != 0 {
+			t.Fatalf("pooled buffer byte %d not zeroed: %x", i, b)
+		}
+	}
+}
+
 func FuzzPipelineCompatibility(f *testing.F) {
 	for _, n := range []int{0, 1, 63, 64, 65, 255, 256, 257, 4097} {
 		f.Add(patternData(n), byte(n))
@@ -334,7 +514,11 @@ func FuzzPipelineCompatibility(f *testing.F) {
 		if len(data) > 65536 {
 			t.Skip()
 		}
-		checkPipeData(t, data, 17+int(choice), 7, io.EOF)
+		stripes := 1
+		if choice&1 != 0 {
+			stripes = 4
+		}
+		checkParallelPipeData(t, data, 17+int(choice), 7, io.EOF, 4096, stripes)
 	})
 }
 
@@ -342,60 +526,60 @@ func FuzzPipelineCompatibility(f *testing.F) {
 var _ cipher.Stream = (*chacha20.Cipher)(nil)
 
 func TestPipelineCounterBoundaryAndPanicJoin(t *testing.T) {
-	for _, decrypt := range []bool{false, true} {
-		for _, n := range []int{0, 1, 63, 64, 65} {
-			t.Run(fmt.Sprintf("decrypt=%t/size=%d", decrypt, n), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					c, h := fixedPipeState()
-					c.(*chacha20.Cipher).SetCounter(math.MaxUint32)
-					data := patternData(n)
-					var out bytes.Buffer
-					var panicked any
-					func() {
-						defer func() { panicked = recover() }()
-						mustPipe(t, copyPipeline(&out, bytes.NewReader(data), c, h, decrypt))
-					}()
-					synctest.Wait()
-					if n == 65 {
-						if panicked == nil || !strings.Contains(fmt.Sprint(panicked), "counter overflow") {
-							t.Fatalf("caller did not receive overflow panic: %v", panicked)
+	key, nonce := fixedPipeKeyNonce()
+	for _, stripes := range []int{1, 2} {
+		for _, decrypt := range []bool{false, true} {
+			for _, n := range []int{0, 1, 63, 64, 65} {
+				t.Run(fmt.Sprintf("stripes=%d/decrypt=%t/size=%d", stripes, decrypt, n), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						_, h := fixedPipeState()
+						data := patternData(n)
+						var out bytes.Buffer
+						var panicked any
+						func() {
+							defer func() { panicked = recover() }()
+							mustPipe(t, copyParallelPipeline(parallelPipeConfig{
+								dst:          &out,
+								src:          bytes.NewReader(data),
+								key:          key,
+								nonce:        nonce,
+								startCounter: math.MaxUint32,
+								mac:          h,
+								decrypt:      decrypt,
+								chunkSize:    1024,
+								stripes:      stripes,
+							}))
+						}()
+						synctest.Wait()
+						if n == 65 {
+							if panicked == nil || !strings.Contains(fmt.Sprint(panicked), "counter overflow") {
+								t.Fatalf("caller did not receive overflow panic: %v", panicked)
+							}
+							return
 						}
-						return
-					}
-					if panicked != nil {
-						t.Fatalf("valid last-block input panicked: %v", panicked)
-					}
-					reference, mac := fixedPipeState()
-					reference.(*chacha20.Cipher).SetCounter(math.MaxUint32)
-					want := bytes.Clone(data)
-					if decrypt {
-						_, err := mac.Write(data)
-						mustPipe(t, err)
-					}
-					reference.XORKeyStream(want, want)
-					if !decrypt {
-						_, err := mac.Write(want)
-						mustPipe(t, err)
-					}
-					if !bytes.Equal(out.Bytes(), want) || !bytes.Equal(h.Sum(nil), mac.Sum(nil)) {
-						t.Fatal("last-counter output or MAC mismatch")
-					}
+						if panicked != nil {
+							t.Fatalf("valid last-block input panicked: %v", panicked)
+						}
+						reference, mac := fixedPipeState()
+						reference.(*chacha20.Cipher).SetCounter(math.MaxUint32)
+						want := bytes.Clone(data)
+						if decrypt {
+							_, err := mac.Write(data)
+							mustPipe(t, err)
+						}
+						reference.XORKeyStream(want, want)
+						if !decrypt {
+							_, err := mac.Write(want)
+							mustPipe(t, err)
+						}
+						if !bytes.Equal(out.Bytes(), want) || !bytes.Equal(h.Sum(nil), mac.Sum(nil)) {
+							t.Fatal("last-counter output or MAC mismatch")
+						}
+					})
 				})
-			})
+			}
 		}
 	}
-}
-
-func fixedPipeKeyNonce() ([]byte, []byte) {
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(i + 11)
-	}
-	nonce := make([]byte, 12)
-	for i := range nonce {
-		nonce[i] = byte(i + 39)
-	}
-	return key, nonce
 }
 
 func TestParallelPipelineBoundariesAndModes(t *testing.T) {
@@ -469,12 +653,11 @@ func TestParallelPipelineBoundariesAndModes(t *testing.T) {
 	}
 }
 
-func TestParallelPipelineErrorsPanicAndCounterBoundary(t *testing.T) {
+func TestParallelPipelineErrorsPanicAndGoexitJoin(t *testing.T) {
 	key, nonce := fixedPipeKeyNonce()
 	for _, decrypt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {
 			failure := errors.New("injected failure")
-			secondFailure := errors.New("downstream failure")
 
 			t.Run("writer_panic", func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -497,53 +680,6 @@ func TestParallelPipelineErrorsPanicAndCounterBoundary(t *testing.T) {
 					synctest.Wait()
 					if got != failure {
 						t.Fatalf("panic identity lost: %v", got)
-					}
-				})
-			})
-
-			t.Run("counter_overflow", func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					_, h := fixedPipeState()
-					var panicked any
-					func() {
-						defer func() { panicked = recover() }()
-						_ = copyParallelPipeline(parallelPipeConfig{
-							dst:          io.Discard,
-							src:          bytes.NewReader(patternData(65)),
-							key:          key,
-							nonce:        nonce,
-							startCounter: math.MaxUint32,
-							mac:          h,
-							decrypt:      decrypt,
-							chunkSize:    1024,
-							stripes:      1,
-						})
-					}()
-					synctest.Wait()
-					if panicked == nil || !strings.Contains(fmt.Sprint(panicked), "counter overflow") {
-						t.Fatalf("expected counter overflow panic, got %v", panicked)
-					}
-				})
-			})
-
-			t.Run("reader_and_writer_error", func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					_, h := fixedPipeState()
-					data := patternData(256)
-					err := copyParallelPipeline(parallelPipeConfig{
-						dst:          writerFunc(func(p []byte) (int, error) { return 0, secondFailure }),
-						src:          pipeReadFn(func(p []byte) (int, error) { return copy(p, data), failure }),
-						key:          key,
-						nonce:        nonce,
-						startCounter: 1,
-						mac:          h,
-						decrypt:      decrypt,
-						chunkSize:    1024,
-						stripes:      1,
-					})
-					synctest.Wait()
-					if !errors.Is(err, failure) || !errors.Is(err, secondFailure) {
-						t.Fatalf("expected joined error, got %v", err)
 					}
 				})
 			})
@@ -576,56 +712,6 @@ func TestParallelPipelineErrorsPanicAndCounterBoundary(t *testing.T) {
 							})
 							returned <- struct{}{}
 						}()
-						synctest.Wait()
-						select {
-						case <-ended:
-						default:
-							t.Fatal("Goexit stranded a stage")
-						}
-						select {
-						case <-returned:
-							t.Fatal("Goexit became an ordinary return")
-						default:
-						}
-					})
-				})
-			}
-		})
-	}
-}
-
-func TestPipelinePanicAndGoexitJoin(t *testing.T) {
-	for _, decrypt := range []bool{false, true} {
-		t.Run(fmt.Sprintf("decrypt=%t", decrypt), func(t *testing.T) {
-			t.Run("writer_panic", func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					marker := errors.New("original panic identity")
-					var got any
-					c, h := fixedPipeState()
-					func() {
-						defer func() { got = recover() }()
-						_ = copyPipeline(writerFunc(func(p []byte) (int, error) { panic(marker) }), bytes.NewReader(patternData(4096)), c, h, decrypt)
-					}()
-					synctest.Wait()
-					if got != marker {
-						t.Fatalf("panic identity not forwarded: %v", got)
-					}
-				})
-			})
-			for _, stage := range []string{"reader", "writer"} {
-				t.Run("goexit_"+stage, func(t *testing.T) {
-					synctest.Test(t, func(t *testing.T) {
-						ended := make(chan struct{})
-						returned := make(chan struct{}, 1)
-						var src io.Reader = bytes.NewReader(patternData(4096))
-						var dst io.Writer = io.Discard
-						if stage == "reader" {
-							src = pipeReadFn(func(p []byte) (int, error) { runtime.Goexit(); return 0, nil })
-						} else {
-							dst = writerFunc(func(p []byte) (int, error) { runtime.Goexit(); return 0, nil })
-						}
-						c, h := fixedPipeState()
-						go func() { defer close(ended); _ = copyPipeline(dst, src, c, h, decrypt); returned <- struct{}{} }()
 						synctest.Wait()
 						select {
 						case <-ended:

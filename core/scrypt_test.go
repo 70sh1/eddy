@@ -62,35 +62,32 @@ func TestResolveKDFPlan(t *testing.T) {
 	defer runtime.GOMAXPROCS(prev)
 
 	cases := []struct {
-		name         string
-		files        int
-		maxMem       int64
-		forcedStride int
-		wantSlots    int
-		wantStride   int
+		name       string
+		files      int
+		maxMem     int64
+		wantSlots  int
+		wantStride int
 	}{
-		{"single 512M", 1, 512 << 20, 0, 1, 1},
-		{"single 32M", 1, 32 << 20, 0, 1, 2},
-		{"single 16M", 1, 16 << 20, 0, 1, 4},
-		{"batch 1G", 20, 1 << 30, 0, 8, 1},
-		{"batch 512M", 20, 512 << 20, 0, 8, 1},
-		{"batch 128M", 20, 128 << 20, 0, 2, 1},
-		{"batch 64M", 20, 64 << 20, 0, 2, 2},
-		{"batch 32M", 20, 32 << 20, 0, 2, 4},
-		{"batch 16M", 20, 16 << 20, 0, 1, 4},
-		{"forced stride 2", 20, 128 << 20, 2, 4, 2},
-		{"forced stride 4", 20, 128 << 20, 4, 8, 4},
+		{"single 512M", 1, 512 << 20, 1, 1},
+		{"single 32M", 1, 32 << 20, 1, 2},
+		{"single 16M", 1, 16 << 20, 1, 4},
+		{"batch 1G", 20, 1 << 30, 8, 1},
+		{"batch 512M", 20, 512 << 20, 8, 1},
+		{"batch 128M", 20, 128 << 20, 2, 1},
+		{"batch 64M", 20, 64 << 20, 2, 2},
+		{"batch 32M", 20, 32 << 20, 2, 4},
+		{"batch 16M", 20, 16 << 20, 1, 4},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			slots, stride := resolveKDFPlan(tc.files, tc.maxMem, tc.forcedStride)
+			slots, stride := resolveKDFPlan(tc.files, tc.maxMem)
 			require.Equal(t, tc.wantSlots, slots)
 			require.Equal(t, tc.wantStride, stride)
 		})
 	}
 
 	runtime.GOMAXPROCS(10)
-	slots, stride := resolveKDFPlan(20, 1<<30, 0)
+	slots, stride := resolveKDFPlan(20, 1<<30)
 	require.Equal(t, 10, slots)
 	require.Equal(t, 1, stride)
 }

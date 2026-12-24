@@ -10,8 +10,6 @@ import (
 
 	"github.com/70sh1/eddy/testutils"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/blake2b"
-	"golang.org/x/crypto/chacha20"
 )
 
 const password = "super-secret"
@@ -63,111 +61,6 @@ func TestDeriveKeyError(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, key)
 	}
-}
-
-func TestNewProcessor(t *testing.T) {
-	dir := testutils.TestFilesSetup()
-	defer testutils.TestFilesCleanup(dir)
-
-	pathsIn := []string{filepath.Join(dir, "big.txt"), filepath.Join(dir, "small.txt")}
-	var filesIn []*os.File
-	for _, path := range pathsIn {
-		file, err := os.Open(path)
-		testutils.PanicIfErr(err)
-		filesIn = append(filesIn, file)
-	}
-
-	for _, file := range filesIn {
-		processor, err := newProcessor(file, password, Encryption)
-		require.NoError(t, err)
-		processor.source.Close()
-		require.NotNil(t, processor.c)
-		require.NotNil(t, processor.source)
-		require.Len(t, processor.nonce, chacha20.NonceSize)
-		require.Len(t, processor.scryptSalt, 16)
-	}
-
-	file, err := os.Open(filepath.Join(dir, "small.txt.eddy"))
-	testutils.PanicIfErr(err)
-	processor, err := newProcessor(file, password, Decryption)
-	require.NoError(t, err)
-	processor.source.Close()
-	require.NotNil(t, processor.c)
-	require.NotNil(t, processor.source)
-	require.Equal(t, []byte{159, 21, 91, 197, 188, 218, 176, 90, 10, 110, 138, 23}, processor.nonce)
-	require.Equal(t, []byte{39, 152, 144, 26, 35, 122, 186, 87, 36, 248, 3, 230, 164, 17, 138, 182}, processor.scryptSalt)
-}
-
-func TestNewProcessorError(t *testing.T) {
-	dir := testutils.TestFilesSetup()
-	defer testutils.TestFilesCleanup(dir)
-
-	emptyFile, err := os.Open(filepath.Join(dir, "empty.txt"))
-	testutils.PanicIfErr(err)
-	defer emptyFile.Close()
-	tooShortFile, err := os.Open(filepath.Join(dir, "too-short.txt.eddy"))
-	testutils.PanicIfErr(err)
-	defer tooShortFile.Close()
-
-	processor, err := newProcessor(emptyFile, password, Decryption)
-	require.ErrorContains(t, err, "error generating/reading nonce")
-	require.Nil(t, processor)
-
-	processor, err = newProcessor(tooShortFile, password, Decryption)
-	require.ErrorContains(t, err, "error generating/reading salt")
-	require.Nil(t, processor)
-}
-
-func TestEncryptorRead(t *testing.T) {
-	dir := testutils.TestFilesSetup()
-	defer testutils.TestFilesCleanup(dir)
-
-	source, err := os.Open(filepath.Join(dir, "big.txt"))
-	testutils.PanicIfErr(err)
-	defer source.Close()
-	nonce := make([]byte, chacha20.NonceSize)
-	salt := make([]byte, 16)
-	key, err := deriveKey(password, salt)
-	testutils.PanicIfErr(err)
-	blakeKey := make([]byte, 32)
-	c, err := chacha20.NewUnauthenticatedCipher(key, nonce)
-	testutils.PanicIfErr(err)
-	c.XORKeyStream(blakeKey, blakeKey)
-	blake, err := blake2b.New512(blakeKey)
-	testutils.PanicIfErr(err)
-	enc := (*encryptor)(&processor{c, blake, source, nonce, salt})
-
-	buf := make([]byte, 128)
-	expectedBuf := []byte{1, 162, 190, 84, 106, 208, 57, 159, 172, 57, 227, 136, 60, 166, 145, 17, 0, 194, 255, 76, 197, 228, 129, 157, 209, 248, 40, 93, 149, 211, 221, 109, 251, 214, 18, 213, 230, 42, 48, 214, 28, 60, 84, 169, 94, 135, 212, 110, 216, 143, 78, 168, 171, 60, 206, 127, 138, 131, 57, 79, 169, 166, 157, 219, 115, 171, 115, 19, 100, 249, 149, 39, 99, 164, 190, 150, 102, 46, 156, 23, 148, 112, 204, 102, 2, 56, 27, 250, 128, 7, 62, 172, 130, 233, 89, 76, 59, 55, 12, 241, 49, 134, 10, 182, 246, 217, 80, 208, 15, 188, 111, 110, 133, 243, 36, 243, 154, 146, 82, 187, 233, 225, 64, 212, 185, 168, 78, 20}
-
-	n, err := enc.Read(buf)
-
-	require.NoError(t, err)
-	require.Equal(t, 128, n)
-	require.Equal(t, expectedBuf, buf)
-}
-
-func TestEncryptorReadEOF(t *testing.T) {
-	dir := testutils.TestFilesSetup()
-	defer testutils.TestFilesCleanup(dir)
-
-	emptyFile, err := os.Open(filepath.Join(dir, "empty.txt"))
-	testutils.PanicIfErr(err)
-
-	processor, err := newProcessor(emptyFile, password, Encryption)
-	if err != nil {
-		processor.source.Close()
-		panic(err)
-	}
-	defer processor.source.Close()
-
-	enc := (*encryptor)(processor)
-	buf := make([]byte, 128)
-
-	n, err := enc.Read(buf)
-	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, n, 0)
-	require.Equal(t, buf, make([]byte, 128))
 }
 
 func TestEncryptDecryptFile(t *testing.T) {

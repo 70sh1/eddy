@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"io"
-	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -24,7 +22,6 @@ type Batch struct {
 	crypt          *cryptPool
 	remainingLarge atomic.Int64
 	maxMemory      int64
-	kdfStride      int
 	ctx            context.Context
 }
 
@@ -45,13 +42,6 @@ func WithMaxMemory(bytes int64) BatchOption {
 	}
 }
 
-// WithKDFStride forces the sparse-checkpoint stride (1, 2, or 4) for scrypt.
-func WithKDFStride(stride int) BatchOption {
-	return func(b *Batch) {
-		b.kdfStride = stride
-	}
-}
-
 // NewBatch creates a batch coordinator for totalFiles files containing
 // largeFiles files at or above LargeFileThreshold.
 func NewBatch(totalFiles, largeFiles int, opts ...BatchOption) *Batch {
@@ -61,7 +51,7 @@ func NewBatch(totalFiles, largeFiles int, opts ...BatchOption) *Batch {
 			opt(b)
 		}
 	}
-	slots, stride := resolveKDFPlan(totalFiles, b.maxMemory, b.kdfStride)
+	slots, stride := resolveKDFPlan(totalFiles, b.maxMemory)
 	b.kdf = newKDFPool(slots, stride, int64(totalFiles))
 	b.remainingLarge.Store(int64(max(0, largeFiles)))
 	return b
@@ -82,10 +72,7 @@ func (b *Batch) Processor() FileProcessor {
 	if b == nil {
 		return FileProcessor{}
 	}
-	return FileProcessor{
-		batch:     b,
-		kdfStride: b.kdfStride,
-	}
+	return FileProcessor{batch: b}
 }
 
 // SkipFile accounts for a file that failed before entering key derivation.
@@ -126,29 +113,14 @@ type FileProcessor struct {
 	concurrentFiles int
 	minSize         int64
 	batch           *Batch
-	kdfStride       int
 	onPromote       func()
+	onBeforeRead    func()
 }
 
 // NewFileProcessor plans for at most concurrentFiles simultaneous operations.
 // Large files use a multi-stage parallel pipeline when spare CPU budget is available.
 func NewFileProcessor(concurrentFiles int) FileProcessor {
 	return FileProcessor{concurrentFiles: max(1, concurrentFiles)}
-}
-
-func (p FileProcessor) usePipeline(source *os.File) bool {
-	if p.activeConcurrency() > runtime.GOMAXPROCS(0)/2 {
-		return false
-	}
-	info, err := source.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	offset, err := source.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return false
-	}
-	return info.Size()-offset >= p.effectiveMinSize()
 }
 
 func (p FileProcessor) effectiveMinSize() int64 {
@@ -210,7 +182,7 @@ func (p FileProcessor) deriveKey(password string, salt []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return deriveKeyWithPlan(password, salt, p.kdfStride)
+	return deriveKey(password, salt)
 }
 
 func (p FileProcessor) skipKDF() {

@@ -271,17 +271,10 @@ func resolveMemoryBudget(maxMemory int64) int64 {
 	return max(budget, int64(16<<20))
 }
 
-func resolveKDFPlan(fileCount int, maxMemory int64, forcedStride int) (slots int, stride int) {
+func resolveKDFPlan(fileCount int, maxMemory int64) (slots int, stride int) {
 	files := max(1, fileCount)
 	procs := max(1, runtime.GOMAXPROCS(0))
 	budget := resolveMemoryBudget(maxMemory)
-
-	if forcedStride == 1 || forcedStride == 2 || forcedStride == 4 {
-		stride = forcedStride
-		arenaBytes := int64(scryptFullBytes) / int64(stride)
-		slots = max(1, min(files, procs, int(budget/arenaBytes)))
-		return slots, stride
-	}
 
 	if files == 1 {
 		switch {
@@ -309,7 +302,11 @@ func resolveKDFPlan(fileCount int, maxMemory int64, forcedStride int) (slots int
 		stride = 4
 	}
 	arenaBytes := int64(scryptFullBytes) / int64(stride)
-	slots = max(1, min(files, procs, int(budget/arenaBytes)))
+	maxSlots := int64(min(files, procs))
+	if byMem := budget / arenaBytes; byMem < maxSlots {
+		maxSlots = byMem
+	}
+	slots = max(1, int(maxSlots))
 	return slots, stride
 }
 
